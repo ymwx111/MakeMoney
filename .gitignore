@@ -13,6 +13,7 @@ dist/
 
 # Local DB & Secrets
 *.db
+!backend/tests/fixtures/legacy_makemoney_sanitized.db
 *.sqlite
 *.sqlite3
 .env

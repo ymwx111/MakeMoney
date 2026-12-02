@@ -4,15 +4,24 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.execution_routes import execution_router
+from app.api.guardian_routes import guardian_router
 from app.api.monitor_routes import monitor_router
 from app.api.platform_routes import platform_router
 from app.api.routes import router as api_router
 from app.api.team_routes import team_router
-from app.core.database import SessionLocal, init_db
+from app.core.database import SessionLocal, bootstrap_database
+from app.core.runtime_guard import (
+    LOOPBACK_ORIGIN_PATTERN,
+    LOOPBACK_ORIGINS,
+    SingleInstanceLock,
+    require_loopback_origin_and_token,
+)
+from app.execution.broker import close_active_bridges
+from app.execution.order_service import recover_pending_intents
 from app.models.entities import AccountState, WatchlistItem
-from app.scheduler.jobs import start_scheduler
+from app.scheduler.jobs import scheduler, start_scheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +41,7 @@ DEFAULT_STARTER_WATCHLIST = [
 def _seed_defaults() -> None:
     db = SessionLocal()
     try:
+        recover_pending_intents(db)
         if not db.get(AccountState, 1):
             db.add(AccountState(id=1, initial_capital=500_000.0, cash=500_000.0))
         if db.query(WatchlistItem).count() == 0:
@@ -43,11 +53,25 @@ def _seed_defaults() -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    init_db()
-    _seed_defaults()
-    start_scheduler()
-    yield
+async def lifespan(app: FastAPI):
+    with SingleInstanceLock():
+        app.state.instance_locked = True
+        try:
+            bootstrap_database()
+            _seed_defaults()
+            start_scheduler()
+            yield
+        finally:
+            try:
+                if scheduler.running:
+                    scheduler.shutdown(wait=True)
+                    # A restarted scheduler needs a fresh thread pool.
+                    scheduler.remove_executor("default", shutdown=False)
+            finally:
+                try:
+                    close_active_bridges()
+                finally:
+                    app.state.instance_locked = False
 
 
 app = FastAPI(
@@ -57,17 +81,17 @@ app = FastAPI(
 )
 
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    require_loopback_origin_and_token,
+    allow_origins=LOOPBACK_ORIGINS,
+    allow_origin_regex=LOOPBACK_ORIGIN_PATTERN,
 )
 
 app.include_router(api_router)
 app.include_router(team_router)
 app.include_router(monitor_router)
 app.include_router(platform_router)
+app.include_router(guardian_router)
+app.include_router(execution_router)
 
 
 @app.get("/health")

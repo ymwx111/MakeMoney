@@ -138,7 +138,7 @@ def fetch_tencent_quotes(
                 vol_ratio = _safe_float(parts[49]) if len(parts) > 49 else None
 
                 sym = parts[2].strip()
-                out[raw_code] = {
+                quote = {
                     "symbol": sym,
                     "name": parts[1].strip(),
                     "price": round(price, 2),
@@ -153,6 +153,13 @@ def fetch_tencent_quotes(
                     "amount": amount_wan * 1e4,
                     "volume_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
                 }
+                try:
+                    quote["as_of"] = datetime.strptime(parts[30], "%Y%m%d%H%M%S").replace(
+                        tzinfo=_SHANGHAI
+                    ).isoformat()
+                except ValueError:
+                    pass
+                out[raw_code] = quote
         except Exception as exc:
             logger.warning("Tencent quote fetch failed: %s", exc)
     return out
@@ -380,14 +387,13 @@ class MarketDataService:
             except TimeoutError:
                 radar = None
 
-            radar = (
-                radar
-                or _tencent_radar()
-                or _read_cache("market_radar", ttl_seconds=86400)
-                or _radar_payload("tencent_core_fallback", [], [])
+            radar = radar or _tencent_radar()
+            if radar:
+                _write_cache("market_radar", radar)
+                return radar
+            return _read_cache("market_radar", ttl_seconds=86400) or _radar_payload(
+                "tencent_core_fallback", [], []
             )
-            _write_cache("market_radar", radar)
-            return radar
 
     def get_major_indices(self) -> list[dict[str, Any]]:
         cached = _read_cache("major_indices", ttl_seconds=60)

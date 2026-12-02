@@ -2,23 +2,26 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowUpRight, Bell, Check, Plus, Radar } from 'lucide-react'
 import { api, fmtPct, formatProposalSource, pctClass, type MarketRadar, type MonitorRule, type TeamCard, type TradeProposal } from '../api/client'
+import { executionLabels, formatMonitorRuleText, monitorCondition, monitorStatusLabels } from '../monitorFormat'
+import type { RouteNavigate } from '../navigation'
+import { MarkdownView } from './MarkdownView'
+import { RadarSummary } from './RadarSummary'
 import { RiskChecks } from './RiskChecks'
 import { useToast } from './Toast'
-import type { StrategyFocus } from '../pages/StrategyLabPage'
-import { RadarSummary } from '../pages/DashboardPage'
-import { executionLabels, formatMonitorRuleText, monitorCondition, monitorStatusLabels } from '../pages/MonitorPage'
+import { WorkbenchDialog } from './WorkbenchDialog'
+import { buttonBase, buttonClass, cardClass } from './workbenchStyles'
 
-interface TeamCardsProps {
-  cards: TeamCard[]
+interface TeamCardActions {
   watchlistSymbols: Set<string>
   onOpenStock: (symbol: string) => void
-  onNavigate: (tab: string, focus?: StrategyFocus) => void
+  onNavigate: RouteNavigate
   onChanged: () => void | Promise<void>
 }
 
-const buttonBase = 'inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50'
-const buttonClass = `${buttonBase} border-zinc-200 bg-white text-zinc-700 hover:bg-slate-50 hover:text-[#1D4ED8]`
-const cardClass = 'min-w-0 space-y-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
+interface TeamCardsProps extends TeamCardActions {
+  cards: TeamCard[]
+  onInspect?: (card: TeamCard) => void
+}
 
 function numberText(value: number | null | undefined, digits = 2) {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '--'
@@ -72,13 +75,14 @@ function WatchlistButton({ symbol, name, watchlistSymbols, onChanged }: {
 }
 
 const proposalStatus: Record<TradeProposal['status'] | 'unavailable', string> = {
-  PENDING: '待人工确认', CONFIRMED: '已确认执行', REJECTED: '已忽略', EXPIRED: '已过期', unavailable: '请前往交易台核验状态',
+  PENDING: '待人工确认', CONFIRMED: '已记入模拟账', REJECTED: '已忽略', EXPIRED: '已过期', unavailable: '请前往模拟账核验状态',
 }
 
-function TradeProposalCard({ proposal, onNavigate, onChanged }: {
+function TradeProposalCard({ proposal, onNavigate, onChanged, inspect }: {
   proposal: TradeProposal
   onNavigate: TeamCardsProps['onNavigate']
   onChanged: TeamCardsProps['onChanged']
+  inspect?: ReactNode
 }) {
   const [status, setStatus] = useState<TradeProposal['status'] | 'unavailable' | null>(
     proposal.status === 'PENDING' ? null : proposal.status,
@@ -112,7 +116,7 @@ function TradeProposalCard({ proposal, onNavigate, onChanged }: {
       if (!latest || latest.status !== 'PENDING') return
       if (confirm) {
         if (!latest.risk_passed) throw new Error('当前提案未通过风控')
-        await api.confirmProposal(proposal.id, { note: '投研团队人工确认执行' })
+        await api.confirmProposal(proposal.id, { note: '投研团队人工确认模拟成交' })
       } else {
         await api.rejectProposal(proposal.id, '投研团队人工忽略')
       }
@@ -130,7 +134,7 @@ function TradeProposalCard({ proposal, onNavigate, onChanged }: {
     <section className={cardClass}>
       <div className="flex flex-wrap items-center gap-2">
         <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${buy ? 'ashare-up bg-red-50' : 'ashare-down bg-emerald-50'}`}>
-          {buy ? '买入' : '卖出'}提案
+          模拟{buy ? '买入' : '卖出'}提案
         </span>
         <h3 className="text-sm font-semibold">{proposal.name} <span className="font-num text-xs text-zinc-500">{proposal.symbol}</span></h3>
         {proposal.source && <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-zinc-500">{formatProposalSource(proposal.source)}</span>}
@@ -142,7 +146,7 @@ function TradeProposalCard({ proposal, onNavigate, onChanged }: {
         {(!status || status === 'PENDING') && (
           <>
             <button type="button" disabled={busy || status !== 'PENDING' || !proposal.risk_passed} onClick={() => void resolve(true)} className={`${buttonBase} border-[#1D4ED8] bg-[#1D4ED8] text-white hover:bg-[#1E40AF]`}>
-              人工确认执行
+              确认记入模拟账
             </button>
             <button type="button" disabled={busy || status !== 'PENDING'} onClick={() => void resolve(false)} className={`${buttonBase} border-red-200 bg-white text-red-700 hover:bg-red-50 hover:text-red-800`}>
               忽略
@@ -152,20 +156,28 @@ function TradeProposalCard({ proposal, onNavigate, onChanged }: {
         <span role="status" className={`text-xs ${status === 'PENDING' ? 'text-amber-700' : 'text-zinc-500'}`}>
           {busy ? '处理中' : status ? proposalStatus[status] : '核验提案状态中'}
         </span>
-        {status === 'unavailable' && <button type="button" className={buttonClass} onClick={() => onNavigate('trade-desk')}>前往交易台</button>}
+        <button type="button" className={buttonClass} onClick={() => onNavigate({ tab: 'trade-desk', tradeDeskSubTab: 'paper' })}>前往模拟账</button>
+        {inspect}
       </div>
       {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
     </section>
   )
 }
 
-export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, onChanged }: TeamCardsProps) {
+export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, onChanged, onInspect }: TeamCardsProps) {
   if (cards.length === 0) return null
 
   return (
     <div className="space-y-2.5">
-      {cards.map(({ type, data, title }, index) => {
-        const key = `${type}-${data.id ?? data.run_id ?? index}`
+      {cards.map((card, index) => {
+        const { type, title } = card
+        const data = card.data ?? {}
+        const key = `${type}-${index}`
+        const inspect = onInspect && (
+          <button type="button" className={buttonClass} onClick={() => onInspect(card)}>
+            查看详情 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+        )
         switch (type) {
           case 'stock_snapshot': {
             const change = data.price > 0 ? data.change_pct : null
@@ -183,18 +195,32 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                   { label: 'PE(TTM)', value: numberText(data.pe_ttm) }, { label: 'PB', value: numberText(data.pb) },
                   { label: 'RSI(14)', value: numberText(data.rsi14, 1) }, { label: 'MACD', value: data.macd_signal ?? '--' },
                   { label: '20 日支撑', value: priceText(data.support_20d) }, { label: '20 日阻力', value: priceText(data.resistance_20d) },
+                  ...(!onInspect ? [{ label: '换手率', value: fmtPct(data.turnover_rate, false) }] : []),
                 ]} />
+                {!onInspect && Array.isArray(data.news_titles) && data.news_titles.length > 0 && (
+                  <div className="space-y-1.5 border-t border-zinc-200 pt-3">
+                    <h4 className="text-xs font-semibold text-zinc-700">快照新闻</h4>
+                    <ul className="space-y-1.5 text-sm text-zinc-600">
+                      {data.news_titles.map((headline: string, index: number) => <li key={index} className="break-words">{headline}</li>)}
+                    </ul>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-start gap-2">
-                  <button type="button" className={buttonClass} onClick={() => onOpenStock(data.symbol)}>
-                    打开 K 线投研室 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
-                  </button>
-                  <WatchlistButton symbol={data.symbol} name={data.name} watchlistSymbols={watchlistSymbols} onChanged={onChanged} />
+                  {data.symbol && (
+                    <>
+                      <button type="button" className={buttonClass} onClick={() => onOpenStock(data.symbol)}>
+                        打开个股深度排雷 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
+                      </button>
+                      <WatchlistButton symbol={data.symbol} name={data.name} watchlistSymbols={watchlistSymbols} onChanged={onChanged} />
+                    </>
+                  )}
+                  {inspect}
                 </div>
               </section>
             )
           }
           case 'screener_result': {
-            const picks: { symbol: string; name: string; price: number; ai_score: number; reason: string }[] = data.picks ?? []
+            const picks: { symbol: string; name: string; price: number; ai_score: number; reason: string; risk_note?: string }[] = Array.isArray(data.picks) ? data.picks : []
             return (
               <section key={key} className={cardClass}>
                 <h3 className="text-sm font-semibold">{data.preset_name || title}</h3>
@@ -210,6 +236,7 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                             <span className="text-xs text-zinc-600">AI 评分 <strong className="font-num">{numberText(pick.ai_score, 0)}</strong></span>
                           </div>
                           <p className="break-words text-xs leading-relaxed text-zinc-600">{pick.reason}</p>
+                          {!onInspect && pick.risk_note && <p className="break-words text-xs leading-relaxed text-amber-800">风险提示 · {pick.risk_note}</p>}
                         </div>
                         <div className="flex max-w-full flex-wrap items-start gap-1.5">
                           <button type="button" className={buttonClass} onClick={() => onOpenStock(pick.symbol)}>投研</button>
@@ -219,11 +246,13 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                     ))}
                   </ul>
                 )}
+                {inspect}
               </section>
             )
           }
           case 'backtest_run': {
             const drawdown = data.max_drawdown_pct
+            const runId = Number(data.run_id)
             return (
               <section key={key} className={cardClass}>
                 <div>
@@ -240,12 +269,10 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                   { label: 'Sharpe', value: numberText(data.sharpe_ratio) },
                   { label: '胜率', value: fmtPct(data.win_rate_pct, false) },
                   { label: '成交笔数', value: numberText(data.total_trades, 0) },
+                  ...(!onInspect ? [{ label: '年化收益', value: fmtPct(data.annual_return_pct), color: pctClass(data.annual_return_pct) }] : []),
                 ]} />
-                <button type="button" className={buttonClass} onClick={() => onNavigate('strategy-lab', {
-                  runId: data.run_id, symbol: data.symbol, stockName: data.stock_name, strategyId: data.strategy_id,
-                })}>
-                  前往策略实验室 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
-                </button>
+                {inspect}
+                {!onInspect && Number.isSafeInteger(runId) && runId > 0 && <BacktestDetails runId={runId} />}
               </section>
             )
           }
@@ -257,13 +284,15 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                   <Bell size={15} strokeWidth={1.5} className="text-[#1D4ED8]" aria-hidden="true" />
                   {rule.name || rule.symbol} <span className="font-num text-xs text-zinc-500">{rule.symbol}</span>
                 </h3>
-                <p className="font-num text-sm text-zinc-700">{monitorCondition(rule)}</p>
+                {rule.rule_type && <p className="font-num text-sm text-zinc-700">{monitorCondition(rule)}</p>}
+                {!onInspect && rule.note && <p className="break-words text-sm text-zinc-600">{rule.note}</p>}
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-md bg-slate-100 px-2 py-1 text-zinc-700">{executionLabels[rule.execution_mode]}</span>
                   <span className="rounded-md bg-blue-50 px-2 py-1 text-[#1D4ED8]">{monitorStatusLabels[rule.status]}</span>
-                  <button type="button" className={buttonClass} onClick={() => onNavigate('monitor')}>
-                    前往盯盘与条件单 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
+                  <button type="button" className={buttonClass} onClick={() => onNavigate({ tab: 'monitor', monitorSubTab: 'rules' })}>
+                    前往盘中哨兵 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
                   </button>
+                  {inspect}
                 </div>
               </section>
             )
@@ -273,14 +302,100 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
               <section key={key} className={cardClass}>
                 <h3 className="flex items-center gap-1.5 text-sm font-semibold"><Radar size={15} strokeWidth={1.5} className="text-[#1D4ED8]" aria-hidden="true" /> {title}</h3>
                 <RadarSummary radar={data as MarketRadar} />
+                {!onInspect && data.updated_at && <time className="font-num block text-xs text-zinc-500" dateTime={data.updated_at}>数据时间 {data.updated_at}</time>}
+                {!onInspect && Array.isArray(data.bottom_sectors) && data.bottom_sectors.length > 0 && (
+                  <ul aria-label="领跌板块" className="flex flex-wrap gap-1.5 text-xs">
+                    {data.bottom_sectors.map((sector: { name: string; change_pct: number }, index: number) => (
+                      <li key={index} className="rounded-full border border-zinc-200 bg-slate-50 px-2 py-1">
+                        {sector.name} <strong className={`font-num ${pctClass(sector.change_pct)}`}>{fmtPct(sector.change_pct)}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {inspect}
               </section>
             )
           case 'trade_proposal':
-            return <TradeProposalCard key={key} proposal={data as TradeProposal} onNavigate={onNavigate} onChanged={onChanged} />
+            return <TradeProposalCard key={key} proposal={data as TradeProposal} onNavigate={onNavigate} onChanged={onChanged} inspect={inspect} />
           default:
             return <div key={key} className={`${cardClass} text-sm text-zinc-600`}>{title}</div>
         }
       })}
     </div>
+  )
+}
+
+interface SavedBacktestRun {
+  id: number
+  initial_capital: number
+  profit_loss_ratio: number
+  ai_diagnosis: string
+  trades: { date: string; side: 'BUY' | 'SELL'; price: number; quantity: number; pnl: number | null; reason: string }[]
+}
+
+function BacktestDetails({ runId }: { runId: number }) {
+  const [run, setRun] = useState<SavedBacktestRun | null>()
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let current = true
+    api.getBacktestRuns().then(({ items }) => {
+      if (current) setRun(items.find((item) => item.id === runId) ?? null)
+    }).catch(() => {
+      if (current) setError('逐笔记录暂不可用，已展示会话中保存的回测结果。')
+    })
+    return () => { current = false }
+  }, [runId])
+
+  if (error) return <p role="status" className="text-xs text-zinc-600">{error}</p>
+  if (run === undefined) return <p role="status" className="text-xs text-zinc-600">正在读取逐笔记录</p>
+  if (!run) return <p className="text-xs text-zinc-600">这笔回测已超出近期记录范围，上方为会话留存结果。</p>
+
+  return (
+    <div className="space-y-3">
+      <Metrics items={[
+        { label: '初始本金', value: priceText(run.initial_capital) },
+        { label: '盈亏比', value: numberText(run.profit_loss_ratio) },
+      ]} />
+      {run.ai_diagnosis && <div className="font-num"><MarkdownView text={run.ai_diagnosis} /></div>}
+      {run.trades?.length ? (
+        <div className="max-h-52 overflow-auto rounded-lg border border-zinc-200" tabIndex={0} role="region" aria-label="逐笔回测成交">
+          <table className="w-full min-w-[28rem] text-left text-xs">
+            <thead className="bg-slate-50 text-zinc-600">
+              <tr>{['日期', '方向', '成交价', '股数', '平仓盈亏', '触发原因'].map((label) => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr>
+            </thead>
+            <tbody className="font-num divide-y divide-zinc-200">
+              {run.trades.map((trade, index) => (
+                <tr key={index}>
+                  <td className="whitespace-nowrap px-2 py-2">{trade.date}</td>
+                  <td className={`px-2 py-2 ${trade.side === 'BUY' ? 'ashare-up' : 'ashare-down'}`}>{trade.side === 'BUY' ? '买入' : '卖出'}</td>
+                  <td className="px-2 py-2">{priceText(trade.price)}</td>
+                  <td className="px-2 py-2">{numberText(trade.quantity, 0)}</td>
+                  <td className={`px-2 py-2 ${pctClass(trade.pnl)}`}>{numberText(trade.pnl)}</td>
+                  <td className="px-2 py-2">{trade.reason}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : <p className="text-xs text-zinc-600">此区间暂无回测成交。</p>}
+    </div>
+  )
+}
+
+export function TeamArtifactDialog({ card, createdAt, onClose, ...actions }: TeamCardActions & {
+  card: TeamCard
+  createdAt?: string
+  onClose: () => void
+}) {
+  return (
+    <WorkbenchDialog title={card.title || '研究产物详情'} onClose={onClose} wide>
+      {createdAt && <time className="font-num mb-3 block text-xs text-zinc-500" dateTime={createdAt}>
+        留存时间 {new Date(createdAt).toLocaleString('zh-CN')}
+      </time>}
+      <TeamCards cards={[card]} {...actions}
+        onOpenStock={(symbol) => { onClose(); actions.onOpenStock(symbol) }}
+        onNavigate={(intent) => { onClose(); actions.onNavigate(intent) }} />
+    </WorkbenchDialog>
   )
 }

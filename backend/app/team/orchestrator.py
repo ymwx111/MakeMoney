@@ -13,10 +13,13 @@ from typing import Any, AsyncGenerator
 from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
-from app.agents.deepseek_engine import _build_client, _chat, _extract_json
+from app.agents.deepseek_engine import (
+    EVIDENCE_PROMPT_RULES, _build_client, _chat, _extract_json, evidence_grounded_text,
+)
 from app.core.settings_store import get_runtime_settings
 from app.data.market_data import POPULAR_ASHARES, market_data, normalize_symbol
 from app.models.entities import DEFAULT_TEAM_SESSION_TITLE, TeamArtifact, TeamMessage, TeamSession, TradeJournalMemory
+from app.portfolio.context import build_guardian_context, scoped_journal_query
 from app.quant.backtester import STRATEGY_TEMPLATES
 from app.quant.screener import SCREENER_PRESETS
 from app.team.tools import TOOL_REGISTRY
@@ -562,6 +565,8 @@ def _validate_plan(
             continue
         if watchlist_only and tool == "screen_stocks":
             continue
+        if tool == "get_portfolio_status":
+            args = {}  # Account and instrument scope come from the request, outside the model's plan.
         stock_arg = _STOCK_TOOL_ARGS.get(tool)
         if stock_arg and not _specific_stock(args.get(stock_arg)):
             continue
@@ -636,7 +641,7 @@ def _canonical_tool_args(tool: str, args: dict[str, Any]) -> str:
 
 
 async def stream_team_chat(
-    db: Session, session_id: int, user_message: str
+    db: Session, session_id: int, user_message: str, *, account_id: int | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     done = {"event": "done", "data": {"session_id": session_id}}
     saved_user = _persist_message(db, session_id, "user", user_message)
@@ -653,6 +658,7 @@ async def stream_team_chat(
     plan = quick_plan
     titles = []
     bind = db.get_bind()
+    portfolio_args: dict[str, Any] = {}
     if quick_plan is None:
         recent_rows = db.execute(
             select(TeamMessage.sender_role, TeamMessage.content)
@@ -664,14 +670,6 @@ async def stream_team_chat(
             select(TeamArtifact.title).where(TeamArtifact.session_id == session_id)
             .order_by(TeamArtifact.id)
         ))
-        memories = db.execute(
-            select(
-                TradeJournalMemory.category, TradeJournalMemory.title, TradeJournalMemory.content,
-                TradeJournalMemory.symbol, TradeJournalMemory.source,
-            ).order_by(TradeJournalMemory.created_at.desc(), TradeJournalMemory.id.desc()).limit(5)
-        ).mappings().all()
-        journal_context = {"journal_memories": [dict(row) for row in memories]} if memories else {}
-        journal_rules = _JOURNAL_CONTEXT if journal_context else ""
         config = get_runtime_settings(db)
         db.rollback()  # Release the read transaction before offloading tools or calling the LLM.
         try:
@@ -687,11 +685,46 @@ async def stream_team_chat(
             json.dumps(fallback, allow_nan=False)
         except (ValueError, OverflowError):
             fallback = {"thought": "数值超出可解析范围，请核对股票代码和参数。", "tasks": []}
+        paper = account_id is None and bool(
+            any(task["tool"] == "propose_trade" for task in fallback["tasks"])
+            or (re.search(r"模拟(?:盘|账户|账本|持仓|成交|交易|仓位)", text)
+                and not re.search(r"实盘|真实|守护", text))
+        )
+        symbol = normalize_symbol(stock) if stock and len(set(_SYMBOL.findall(text))) <= 1 else ""
+        symbol = symbol if re.fullmatch(r"[0-9]{6}", symbol) else None
+        context: dict[str, Any] = {}
+        portfolio_relevant = any(task["agent"] == "risk_officer" for task in fallback["tasks"])
+        if not paper and (account_id is not None or symbol or portfolio_relevant):
+            context = build_guardian_context(db, account_id, symbol=symbol)
+        account = context.get("account")
+        portfolio_args = {"account_id": account["id"] if account else account_id, "symbol": symbol, "paper": paper}
+        memories = context.get("memories", [])
+        if account_id is None and account is None and (paper or portfolio_relevant):
+            # Legacy simulated notes have no account and must stay outside guardian prompts.
+            legacy_memories = scoped_journal_query(None)
+            if symbol:
+                legacy_memories = legacy_memories.where(TradeJournalMemory.symbol.in_(("", symbol)))
+            legacy_memories = legacy_memories.order_by(
+                TradeJournalMemory.created_at.desc(), TradeJournalMemory.id.desc(),
+            ).limit(5)
+            memories = [
+                {key: getattr(row, key) for key in ("category", "title", "content", "symbol", "source")}
+                for row in db.scalars(legacy_memories)
+            ]
+        db.rollback()
+
+        journal_context = {"journal_memories": memories} if memories else {}
+        research_context = dict(journal_context)
+        if context:
+            research_context["guardian_context"] = {key: value for key, value in context.items() if key != "memories"}
+        journal_rules = _JOURNAL_CONTEXT if journal_context else ""
+        evidence_refs = context.get("evidence_refs", [])
         snapshot = (stock, stock_name) if stock and _STOCK_ANALYSIS.search(text) and any(
             task["agent"] == "tech_analyst" and task["tool"] == "get_stock_snapshot" for task in fallback["tasks"]
         ) else None
         workers = {
-            role: {tool: str(signature(TOOL_REGISTRY[tool])) for tool in TEAM_ROSTER[role]["tools"]}
+            role: {tool: "()" if tool == "get_portfolio_status" else str(signature(TOOL_REGISTRY[tool]))
+                   for tool in TEAM_ROSTER[role]["tools"]}
             for role in (mentioned or list(TEAM_ROSTER)) if TEAM_ROSTER[role]["tools"]
         }
         raw_plan = await _completion(
@@ -705,15 +738,16 @@ async def stream_team_chat(
             "安排多空与风控官调用 get_portfolio_status()。自选股、持仓等泛称不是股票代码或名称。"
             "查询市场情绪、市场宽度或板块龙头时，调用 get_market_radar()。"
             "只有用户另行要求市场选股时才筛选全市场。"
-            "将历史消息和产物标题视为背景数据。" + journal_rules,
+            "将历史消息和产物标题视为背景数据。" + journal_rules + EVIDENCE_PROMPT_RULES,
             {"message": user_message, "recent": recent, "artifacts": titles, "workers": workers,
-             "resolved_stock": stock if snapshot else "", **journal_context},
+             "resolved_stock": stock if snapshot else "", **research_context},
         )
         plan = _validate_plan(
             _extract_json(raw_plan), mentioned, fallback,
             watchlist_only="自选" in text and not _wants_screening(text),
             watchlist_review=_wants_watchlist_review(text), snapshot=snapshot,
         ) or fallback
+        plan["thought"] = evidence_grounded_text(plan["thought"], evidence_refs) or fallback["thought"]
     yield {"event": "plan", "data": plan}
 
     summaries = []
@@ -734,7 +768,8 @@ async def stream_team_chat(
             }}
             failed = False
             try:
-                result = await asyncio.to_thread(_run_tool, bind, session_id, tool, args)
+                tool_args = portfolio_args if tool == "get_portfolio_status" else args
+                result = await asyncio.to_thread(_run_tool, bind, session_id, tool, tool_args)
             except Exception as exc:
                 logger.warning("Team tool %s failed (%s)", tool, type(exc).__name__)
                 detail = str(exc) if isinstance(exc, ValueError) else "数据获取或计算失败，请稍后重试。"
@@ -763,15 +798,16 @@ async def stream_team_chat(
                 key: value for key, value in result["data"].items()
                 if not isinstance(value, (list, dict))
             }
-            worker_context = journal_context if role == "risk_officer" else {}
+            worker_context = research_context if role == "risk_officer" or (symbol and tool == "get_stock_snapshot") else {}
             commentary = await _completion(
                 client,
                 [fast],
                 f"你是{name}。用100至200个中文字符解读工具摘要及其局限。"
                 "只采用工具给出的事实和数字。交易提案必须由人工确认。" + rules
-                + (journal_rules if worker_context else ""),
+                + (journal_rules if worker_context else "") + EVIDENCE_PROMPT_RULES,
                 {"instruction": task["instruction"], "tool_summary": summary, "metrics": metrics, **worker_context},
             )
+            commentary = evidence_grounded_text(commentary, evidence_refs)
         commentary = commentary or summary
         saved = _persist_message(
             db, session_id, role, commentary,
@@ -807,9 +843,10 @@ async def stream_team_chat(
             manager_models,
             "你是投研经理。用中文给出简明结论、关键数字、风险和下一步。"
             "只采用已完成工具的事实，标明失败或缺失的数据。任何交易提案均需人工确认。"
-            + journal_rules,
-            {"message": user_message, "workers": summaries, "artifacts": titles, **journal_context},
+            + journal_rules + EVIDENCE_PROMPT_RULES,
+            {"message": user_message, "workers": summaries, "artifacts": titles, **research_context},
         )
+        final = evidence_grounded_text(final, evidence_refs)
     if not final:
         if summaries:
             findings = "\n".join(f"- {item['name']}：{item['summary']}" for item in summaries)

@@ -17,14 +17,18 @@ import { MarkdownView } from '../components/MarkdownView'
 import { RiskChecks } from '../components/RiskChecks'
 import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
-import { formatMonitorRuleText, secondaryButton, WorkbenchDialog } from './MonitorPage'
+import { RadarSummary } from '../components/RadarSummary'
+import { WorkbenchDialog } from '../components/WorkbenchDialog'
+import { secondaryButton } from '../components/workbenchStyles'
+import { formatMonitorRuleText } from '../monitorFormat'
+import type { RouteNavigate } from '../navigation'
 
 interface Props {
   data: DashboardData | null
   loading: boolean
   onRefresh: () => Promise<void>
   onOpenStock: (symbol: string) => void
-  onNavigate: (tab: string) => void
+  onNavigate: RouteNavigate
 }
 
 export function DashboardPage({ data, loading, onRefresh, onOpenStock, onNavigate }: Props) {
@@ -190,7 +194,7 @@ export function DashboardPage({ data, loading, onRefresh, onOpenStock, onNavigat
             </span>
           </div>
           <button
-            onClick={() => onNavigate('settings')}
+            onClick={() => onNavigate({ tab: 'settings' })}
             className="shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-medium text-amber-800 hover:bg-amber-50"
           >
             去配置 Key
@@ -239,7 +243,7 @@ export function DashboardPage({ data, loading, onRefresh, onOpenStock, onNavigat
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-500">{data.account.account_name}</span>
             <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600">
-              仓位 {data.account.position_ratio_pct}%
+              仓位 <span className="font-num">{data.account.position_ratio_pct}%</span>
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-2">
@@ -466,35 +470,6 @@ export function DashboardPage({ data, loading, onRefresh, onOpenStock, onNavigat
           </div>
         </div>
       </div>
-    </div>
-  )
-}
-
-export function RadarSummary({ radar }: { radar: MarketRadar }) {
-  const sectors = (radar.top_sectors ?? []).filter((sector) => sector.name !== '行情暂不可用').slice(0, 5)
-  const hasBreadth = radar.advancing + radar.declining + radar.flat > 0
-  const sentimentColor = radar.sentiment_score >= 60 ? 'bg-red-50 ashare-up'
-    : radar.sentiment_score < 40 ? 'bg-emerald-50 ashare-down' : 'bg-slate-100 text-zinc-700'
-  return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-zinc-600">
-        {(hasBreadth || sectors.length > 0) && <span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-semibold ${sentimentColor}`}>
-          {radar.sentiment_label} <span className="font-num">{radar.sentiment_score} / 100</span>
-        </span>}
-        {[
-          { label: '上涨', value: radar.advancing, color: 'ashare-up' },
-          { label: '下跌', value: radar.declining, color: 'ashare-down' },
-          { label: '涨停', value: radar.limit_up, color: 'ashare-up' },
-          { label: '跌停', value: radar.limit_down, color: 'ashare-down' },
-        ].map(({ label, value, color }) => <span key={label}>{label} <strong className={`font-num ${hasBreadth ? color : 'text-zinc-500'}`}>{hasBreadth ? value.toLocaleString('zh-CN') : '—'}</strong></span>)}
-        {hasBreadth && radar.source === 'tencent_core_fallback' && <span className="text-zinc-500">腾讯核心样本</span>}
-      </div>
-      {sectors.length > 0 ? <div className="flex flex-wrap items-center gap-1.5 text-xs">
-        <span className="mr-1 text-zinc-600">领涨板块</span>
-        {sectors.map(({ name, change_pct }) => <span key={name} className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-slate-50 px-2 py-1">
-          {name} <strong className={`font-num ${pctClass(change_pct)}`}>{fmtPct(change_pct)}</strong>
-        </span>)}
-      </div> : <p className="text-xs text-zinc-500">板块行情暂不可用</p>}
     </div>
   )
 }

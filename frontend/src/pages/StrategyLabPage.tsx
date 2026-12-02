@@ -13,14 +13,9 @@ import { api, fmtPct, pctClass, type DeploymentInput, type ExecutionMode } from 
 import { MarkdownView } from '../components/MarkdownView'
 import { StockSearchSelect } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
-import { fieldClass, primaryButton, secondaryButton, WorkbenchDialog } from './MonitorPage'
-
-export interface StrategyFocus {
-  runId?: number
-  symbol?: string
-  stockName?: string
-  strategyId?: string
-}
+import { WorkbenchDialog } from '../components/WorkbenchDialog'
+import { fieldClass, primaryButton, secondaryButton } from '../components/workbenchStyles'
+import type { StrategyFocus } from '../navigation'
 
 const formatPercent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 })
 
@@ -397,7 +392,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
               <div className="mb-3 flex items-center justify-between">
                 <div>
                   <h2 className="text-sm font-semibold text-zinc-900">
-                    净值收益率曲线：{activeRun.stock_name}({activeRun.symbol}) · {activeRun.strategy_name}
+                    净值收益率曲线：{activeRun.stock_name}（<span className="font-num">{activeRun.symbol}</span>） · {activeRun.strategy_name}
                   </h2>
                   <p className="font-num text-xs text-zinc-500">
                     {activeRun.start_date} ~ {activeRun.end_date} · 初始本金 ¥{activeRun.initial_capital.toLocaleString('zh-CN')}
@@ -481,7 +476,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
           {/* Trade Log Table */}
           <div className="rounded-xl border border-zinc-200 bg-white">
             <div className="border-b border-zinc-200 px-5 py-3 text-sm font-semibold text-zinc-900">
-              逐笔回测成交记录（共 {(activeRun.trades || []).length} 笔）
+              逐笔回测成交记录（共 <span className="font-num">{(activeRun.trades || []).length}</span> 笔）
             </div>
             <div className="max-h-72 overflow-y-auto">
               <table className="w-full text-left text-xs">
@@ -538,14 +533,14 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
                 className={`flex w-full flex-wrap items-center justify-between gap-2 px-5 py-3 text-left text-xs hover:bg-slate-50 ${activeRun?.id === r.id ? 'bg-blue-50/60' : ''}`}
               >
                 <div>
-                  <span className="font-semibold text-zinc-900">{r.stock_name}({r.symbol})</span>
+                  <span className="font-semibold text-zinc-900">{r.stock_name}（<span className="font-num">{r.symbol}</span>）</span>
                   <span className="ml-2 text-zinc-500">{r.strategy_name}</span>
                   <span className="font-num ml-2 text-zinc-400">
                     {r.start_date} ~ {r.end_date}
                   </span>
                   <span className="ml-2 inline-flex flex-wrap gap-1 align-middle">
                     {getParamTags(r.strategy_id, r.params).map((tag) => (
-                      <span key={tag} className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">{tag}</span>
+                      <span key={tag} className="font-num rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">{tag}</span>
                     ))}
                   </span>
                 </div>

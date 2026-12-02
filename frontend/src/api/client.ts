@@ -99,6 +99,15 @@ export interface WatchlistRow {
   latest_report: AnalysisReport | null
 }
 
+interface WatchlistItem {
+  id: number
+  symbol: string
+  name: string
+  industry: string
+  group_name: string
+  notes: string
+}
+
 export interface DashboardData {
   market_session: { status: string; label: string }
   llm_configured: boolean
@@ -214,6 +223,11 @@ export interface MonitorRuleInput {
   note: string
 }
 
+type MonitorRulePatch = Partial<Pick<MonitorRuleInput, 'threshold' | 'quantity' | 'execution_mode' | 'note'> & {
+  one_shot: boolean
+  status: ActiveStatus
+}>
+
 export interface MonitorRule extends MonitorRuleInput {
   id: number
   name: string
@@ -294,6 +308,295 @@ export interface DailyBriefing {
   created_at: string
 }
 
+export type EvidenceStatus = 'OK' | 'STALE' | 'ERROR' | 'PARTIAL' | 'RATE_LIMITED' | 'UNSUPPORTED'
+
+export interface RiskEvidence {
+  exchange: string
+  symbol: string
+  domain: 'DISCLOSURE' | 'REDUCTION' | 'UNLOCK' | 'FINANCIAL' | 'FUND_FLOW'
+  window_start: string
+  window_end: string
+  fetch_id: number | null
+  fetched_at: string | null
+  as_of: string | null
+  status: EvidenceStatus
+  completeness: 'COMPLETE' | 'PARTIAL' | 'UNKNOWN'
+  detail: string
+  evidence_refs: number[]
+  events: {
+    id: number
+    fetch_id: number
+    event_date: string
+    title: string
+    source: string
+    source_url: string | null
+    details: Record<string, unknown>
+  }[]
+  verdict: string
+}
+
+export interface GuardianAccount {
+  id: number
+  name: string
+  mode: 'MANUAL_TRACK' | 'QMT_SIM' | 'QMT_LIVE' | 'PAPER'
+  broker_account_ref?: string | null
+  source: string
+  revision: number
+  as_of: string | null
+  coverage: 'FULL' | 'PARTIAL'
+  cash: string | null
+}
+
+interface GuardianHoldingRecord {
+  id: number
+  account_id: number
+  exchange: string
+  symbol: string
+  name: string
+  quantity: number | null
+  sellable: number | null
+  avg_cost: string | null
+  stop_loss_price: string | null
+  take_profit_price: string | null
+  notes: string
+}
+
+type GuardianHoldingMutation = GuardianHoldingRecord & { revision: number }
+
+export interface GuardianHolding extends GuardianHoldingRecord {
+  current_price: number | null
+  current_change_pct: number | null
+  market_value: number | null
+  risk: RiskEvidence[]
+  quote_status: EvidenceStatus
+  quote_as_of: string | null
+  quote: { price: number | null; change_pct: number | null; status: EvidenceStatus; as_of: string | null }
+}
+
+export interface GuardianHoldingEdit {
+  base_revision?: number
+  quantity?: number | null
+  sellable?: number | null
+  avg_cost?: string | number | null
+  stop_loss_price?: string | number | null
+  take_profit_price?: string | number | null
+  name?: string
+  notes?: string
+}
+
+export interface GuardianHoldingInput extends GuardianHoldingEdit {
+  symbol: string
+  exchange?: string
+  quantity: number | null
+}
+
+export interface GuardianOverview {
+  account: GuardianAccount | null
+  holdings: GuardianHolding[]
+  latest_briefing: (DailyBriefing & { summary_json: string }) | null
+  pending_import_batches_count: number
+  monitor_host: { heartbeat: string | null; status: 'OK' | 'STALE' | 'ERROR' }
+  data_health: {
+    quotes: Partial<Record<EvidenceStatus, number>>
+    risk: Partial<Record<EvidenceStatus, number>>
+    risk_coverage_gaps: number
+  }
+}
+
+type HoldingImportSource = 'CSV' | 'EXCEL' | 'TEXT' | 'SCREENSHOT_OCR'
+
+type HoldingImportInput = {
+  account_id: number
+  coverage?: 'FULL' | 'PARTIAL'
+  captured_at?: string
+  filename?: string
+} & ({ source_kind: 'TEXT'; text: string } | { source_kind: 'SCREENSHOT_OCR'; image_base64: string })
+
+export type HoldingImportResolution = 'APPLY' | 'SKIP'
+export type HoldingImportAction = 'ADD' | 'UPDATE' | 'UNCHANGED' | 'INVALID_SKIP' | 'DUPLICATE_SKIP' | 'KEEP_MISSING'
+
+export interface HoldingImportRow {
+  id: number
+  row_number: number
+  action: HoldingImportAction
+  raw: Record<string, unknown>
+  normalized: {
+    exchange?: string
+    symbol?: string
+    name?: string
+    quantity?: number
+    sellable?: number
+    avg_cost?: string
+    stop_loss_price?: string
+    take_profit_price?: string
+    trade_date?: string
+    trade_time?: string | null
+    side?: 'BUY' | 'SELL'
+    price?: string
+    amount?: string | null
+  }
+  warnings: string[]
+  resolution: HoldingImportResolution | null
+}
+
+export interface HoldingImportPreview {
+  batch_id: number
+  account_id: number
+  base_revision: number
+  source_kind: HoldingImportSource
+  file_hash: string
+  kind: 'HOLDING' | 'TRADE'
+  coverage: 'FULL' | 'PARTIAL'
+  captured_at: string
+  status: 'PREVIEWED'
+  warnings: string[]
+  rows: HoldingImportRow[]
+}
+
+interface HoldingImportConfirmation {
+  batch_id: number
+  account_id: number
+  status: 'CONFIRMED'
+  kind: 'HOLDING' | 'TRADE'
+  coverage: 'FULL' | 'PARTIAL'
+  revision: number
+  actions: Partial<Record<HoldingImportAction, number>>
+  applied: number
+  trade_records_inserted: number
+}
+
+export interface GuardianManualTrade {
+  id: number
+  account_id: number
+  batch_id: number
+  trade_date: string
+  trade_time: string | null
+  exchange: string
+  symbol: string
+  name: string
+  broker_trade_id: string
+  side: 'BUY' | 'SELL'
+  quantity: number
+  price: string
+  amount: string | null
+  commission: string | null
+  stamp_duty: string | null
+  transfer_fee: string | null
+  fees: string | null
+}
+
+export interface ArmConditionInput {
+  account_id: number
+  symbol: string
+  name?: string
+  rule_kind: 'HARD_STOP_LOSS' | 'TRAILING_TAKE_PROFIT'
+  side?: 'SELL'
+  trigger_price?: number | string | null
+  trailing_pct?: number | string | null
+  quantity_cap: number
+  min_price_floor?: number | string | null
+  expires_at: string
+  armed_by?: string
+  source?: 'HUMAN' | 'USER' | 'HUMAN_CONFIRM'
+}
+
+export interface ArmedCondition {
+  id: number
+  account_id: number
+  symbol: string
+  name: string
+  rule_kind: ArmConditionInput['rule_kind']
+  side: 'SELL'
+  trigger_price: string | null
+  trailing_pct: string | null
+  high_watermark: string | null
+  quantity_cap: number
+  min_price_floor: string | null
+  grant_hash: string
+  armed_by: string
+  armed_at: string
+  expires_at: string
+  status: 'ARMED' | 'PAUSED' | 'TRIGGERED' | 'EXPIRED' | 'REVOKED'
+  pause_reason: string | null
+  last_evaluated_at: string | null
+  last_price: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ExecutionHalt {
+  id: number
+  account_id: number | null
+  is_halted: boolean
+  reason: string
+  triggered_by: string
+  triggered_at: string
+  resumed_by: string | null
+  resumed_at: string | null
+  updated_at: string
+}
+
+export interface ExecutionStatus {
+  is_halted: boolean
+  halts: ExecutionHalt[]
+  unresolved_unknown_count: number
+  live_risk_limits: {
+    max_order_notional: number
+    max_daily_notional: number
+    max_daily_orders: number
+    max_single_position_pct: number
+    max_total_position_pct: number
+    max_daily_drawdown_pct: number
+    fee_slippage_pct: number
+    min_fee_buffer: number
+  }
+}
+
+interface OrderIntentInput {
+  account_id: number
+  symbol: string
+  name?: string
+  side: 'BUY' | 'SELL'
+  price: string | number
+  quantity: number
+  order_type?: 'LIMIT'
+  source?: string
+  account_revision?: number
+}
+
+type OrderIntentConfirm = Partial<Pick<OrderIntentInput, 'account_id' | 'account_revision' | 'symbol' | 'side' | 'price' | 'quantity'>> & {
+  confirmation_token: string
+}
+
+export interface OrderIntent extends Required<OrderIntentInput> {
+  id: number
+  price: string
+  status: 'DRAFT' | 'AUTHORIZED' | 'RESERVED' | 'DISPATCHING' | 'ACKNOWLEDGED' | 'PART_FILLED' | 'FILLED' | 'CANCEL_PENDING' | 'CANCELED' | 'REJECTED' | 'BLOCKED' | 'UNKNOWN'
+  condition_id: number | null
+  grant_hash: string | null
+  client_order_token: string
+  broker_order_id: string | null
+  reserved_cash: string
+  reserved_qty: number
+  risk_checks_json: RiskCheckItem[]
+  error_message: string | null
+  created_at: string
+  updated_at: string
+  expires_at: string
+}
+
+interface CreatedOrderIntent extends OrderIntent {
+  confirmation_token: string | null
+  risk: { risk_passed: boolean; risk_level: 'PASS' | 'BLOCK'; checks: RiskCheckItem[] }
+}
+
+export interface LlmTestOverrides {
+  llm_base_url?: string
+  llm_api_key?: string
+  llm_fast_model?: string
+  llm_reasoning_model?: string
+}
+
 export interface DeploymentInput {
   strategy_id: 'dual_ma' | 'macd_volume' | 'boll_reversion' | 'rsi_trend'
   strategy_name?: string
@@ -318,6 +621,16 @@ export interface JournalInput {
   category: JournalCategory
   title: string
   content: string
+}
+
+interface JournalScope {
+  account_id?: number
+  symbol?: string
+}
+
+interface JournalReviewInput extends JournalScope {
+  text?: string
+  auto_save?: boolean
 }
 
 export interface JournalMemory extends JournalInput {
@@ -351,24 +664,81 @@ export function fmtYuan(value: number | null | undefined, signed = false): strin
   return `${sign}¥${Math.abs(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-async function requestError(res: Response): Promise<Error> {
-  let msg = `请求失败 (${res.status})`
-  try {
-    const err = await res.json()
-    if (err.detail) msg = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail)
-  } catch {
-    // Keep the HTTP status when there is no JSON detail.
+export class ApiError extends Error {
+  constructor(public readonly status: number, public readonly detail?: unknown) {
+    const message = typeof detail === 'string' ? detail
+      : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string' ? detail.message
+      : detail != null ? JSON.stringify(detail) : `请求失败 (${status})`
+    super(message)
+    this.name = 'ApiError'
   }
-  return new Error(msg)
+}
+
+async function readErrorDetail(res: Response): Promise<unknown> {
+  try {
+    return (await res.json()).detail
+  } catch {
+    return undefined
+  }
+}
+
+async function requestError(res: Response): Promise<ApiError> {
+  return new ApiError(res.status, await readErrorDetail(res))
+}
+
+const tokenHeader = 'X-MakeMoney-Token'
+const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+let sessionToken: string | undefined
+let tokenRequest: Promise<string> | undefined
+
+function getLocalToken(): Promise<string> {
+  if (sessionToken) return Promise.resolve(sessionToken)
+  tokenRequest ??= fetch('/api/runtime/bootstrap', { cache: 'no-store' })
+    .then(async (res) => {
+      if (!res.ok) throw await requestError(res)
+      const { session_token } = await res.json()
+      if (typeof session_token !== 'string' || !session_token) {
+        throw new Error('本机服务未返回会话令牌')
+      }
+      sessionToken = session_token
+      return session_token
+    })
+    .finally(() => { tokenRequest = undefined })
+  return tokenRequest
+}
+
+async function localFetch(path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers)
+  if (!headers.has('Content-Type') && !(init?.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const requestInit = { ...init, headers }
+  if (!mutatingMethods.has(init?.method?.toUpperCase() ?? 'GET')) return fetch(path, requestInit)
+
+  const token = await getLocalToken()
+  headers.set(tokenHeader, token)
+  const response = await fetch(path, requestInit)
+  // Only replay a request the backend rejected before entering its write handler.
+  if (response.status !== 403 || await readErrorDetail(response.clone()) !== 'Invalid or missing local session token') {
+    return response
+  }
+  if (sessionToken === token) sessionToken = undefined
+  headers.set(tokenHeader, await getLocalToken())
+  return fetch(path, requestInit)
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
+  const res = await localFetch(path, init)
   if (!res.ok) throw await requestError(res)
   return res.json()
+}
+
+function query(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) search.set(key, String(value))
+  }
+  return search.size ? `?${search}` : ''
 }
 
 export async function streamTeamChat(
@@ -377,7 +747,7 @@ export async function streamTeamChat(
   onEvent: (event: string, data: any) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`/api/team/sessions/${sessionId}/chat`, {
+  const res = await localFetch(`/api/team/sessions/${sessionId}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message }),
@@ -421,6 +791,7 @@ export async function streamTeamChat(
 }
 
 export const api = {
+  getHealth: (signal?: AbortSignal) => request<{ status: string; service: string }>('/health', { signal }),
   getDashboard: () => request<DashboardData>('/api/dashboard'),
   runDailyAnalysis: () => request<any>('/api/scheduler/run-daily', { method: 'POST' }),
 
@@ -428,6 +799,8 @@ export const api = {
   listMonitorRules: () => request<MonitorRule[]>('/api/monitor/rules'),
   createMonitorRule: (payload: MonitorRuleInput) =>
     request<MonitorRule>('/api/monitor/rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateMonitorRule: (id: number, payload: MonitorRulePatch) =>
+    request<MonitorRule>(`/api/monitor/rules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   setMonitorRuleStatus: (id: number, status: ActiveStatus) =>
     request<MonitorRule>(`/api/monitor/rules/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   deleteMonitorRule: (id: number) => request<{ ok: boolean }>(`/api/monitor/rules/${id}`, { method: 'DELETE' }),
@@ -450,6 +823,68 @@ export const api = {
   importHoldingsImage: (payload: { image_base64: string; broker_name: string; auto_save?: boolean }) =>
     request<HoldingImportResult>('/api/real-holdings/import-image', { method: 'POST', body: JSON.stringify(payload) }),
 
+  getGuardianAccounts: (signal?: AbortSignal) => request<GuardianAccount[]>('/api/guardian/accounts', { signal }),
+  createGuardianAccount: (payload: { name: string; mode?: 'MANUAL_TRACK' | 'QMT_SIM' | 'QMT_LIVE'; broker_account_ref?: string; cash?: number }) =>
+    request<GuardianAccount>('/api/guardian/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  getGuardianOverview: (accountId?: number, signal?: AbortSignal) =>
+    request<GuardianOverview>(`/api/guardian/overview${query({ account_id: accountId })}`, { signal }),
+  upsertGuardianHolding: (accountId: number, payload: GuardianHoldingInput) =>
+    request<GuardianHoldingMutation>(`/api/guardian/accounts/${accountId}/holdings`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  patchGuardianHolding: (accountId: number, holdingId: number, payload: GuardianHoldingEdit) =>
+    request<GuardianHoldingMutation>(`/api/guardian/accounts/${accountId}/holdings/${holdingId}`, {
+      method: 'PATCH', body: JSON.stringify(payload),
+    }),
+  deleteGuardianHolding: (accountId: number, holdingId: number, baseRevision?: number) =>
+    request<{ ok: true; revision: number }>(
+      `/api/guardian/accounts/${accountId}/holdings/${holdingId}${query({ base_revision: baseRevision })}`,
+      { method: 'DELETE' },
+    ),
+  runGuardianRiskScan: (accountId: number) =>
+    request<{ account_id: number; scans: RiskEvidence[] }>('/api/guardian/risk-scan', {
+      method: 'POST', body: JSON.stringify({ account_id: accountId }),
+    }),
+  previewHoldingImport: (payload: HoldingImportInput | FormData) =>
+    request<HoldingImportPreview>('/api/holding-imports/preview', {
+      method: 'POST', body: payload instanceof FormData ? payload : JSON.stringify(payload),
+    }),
+  confirmHoldingImport: (batchId: number, resolutions: Record<number, HoldingImportResolution>) =>
+    request<HoldingImportConfirmation>(`/api/holding-imports/${batchId}/confirm`, {
+      method: 'POST', body: JSON.stringify({ resolutions }),
+    }),
+  listGuardianManualTrades: (accountId: number, signal?: AbortSignal) =>
+    request<GuardianManualTrade[]>(`/api/guardian/accounts/${accountId}/manual-trades`, { signal }),
+
+  getExecutionStatus: (accountId?: number, signal?: AbortSignal) =>
+    request<ExecutionStatus>(`/api/execution/status${query({ account_id: accountId })}`, { signal }),
+  listOrderIntents: (accountId?: number, signal?: AbortSignal) =>
+    request<OrderIntent[]>(`/api/execution/intents${query({ account_id: accountId })}`, { signal }),
+  createOrderIntent: (payload: OrderIntentInput) =>
+    request<CreatedOrderIntent>('/api/execution/intents', { method: 'POST', body: JSON.stringify(payload) }),
+  confirmOrderIntent: (intentId: number, payload: OrderIntentConfirm) =>
+    request<OrderIntent>(`/api/execution/intents/${intentId}/confirm`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  haltExecution: (payload: { account_id?: number; reason: string; triggered_by?: string }) =>
+    request<ExecutionHalt>('/api/execution/halt', { method: 'POST', body: JSON.stringify(payload) }),
+  resumeExecution: (payload: { account_id?: number; resumed_by?: string; acknowledge_unresolved?: boolean }) =>
+    request<ExecutionHalt>('/api/execution/halt/resume', { method: 'POST', body: JSON.stringify(payload) }),
+  cancelOpenOrders: (payload: { account_id: number; confirm_cancel: boolean }) =>
+    request<{ requested: string[]; failed: { broker_order_id: string; error: string }[] }>(
+      '/api/execution/cancel-open-orders', { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  listArmedConditions: (accountId?: number, signal?: AbortSignal) =>
+    request<ArmedCondition[]>(`/api/conditions${query({ account_id: accountId })}`, { signal }),
+  armCondition: (payload: ArmConditionInput, conditionId?: number) =>
+    request<ArmedCondition>(conditionId === undefined ? '/api/conditions' : `/api/conditions/${conditionId}/arm`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  revokeCondition: (conditionId: number) =>
+    request<ArmedCondition>(`/api/conditions/${conditionId}/revoke`, { method: 'POST' }),
+  resumeCondition: (conditionId: number) =>
+    request<ArmedCondition>(`/api/conditions/${conditionId}/resume`, { method: 'POST' }),
+
   listBriefings: (kind?: BriefingKind, limit = 30) =>
     request<DailyBriefing[]>(`/api/briefings?limit=${limit}${kind ? `&kind=${kind}` : ''}`),
   generateBriefing: (kind: BriefingKind) =>
@@ -465,12 +900,15 @@ export const api = {
     '/api/strategies/deployed/scan-all', { method: 'POST' },
   ),
 
-  listJournal: (signal?: AbortSignal) => request<JournalMemory[]>('/api/journal', { signal }),
-  createJournalMemory: (payload: JournalInput) =>
+  listJournal: (signal?: AbortSignal, scope?: JournalScope) =>
+    request<JournalMemory[]>(`/api/journal${query({ ...scope })}`, { signal }),
+  createJournalMemory: (payload: JournalInput & JournalScope & { source?: JournalMemory['source'] }) =>
     request<JournalMemory>('/api/journal', { method: 'POST', body: JSON.stringify(payload) }),
-  deleteJournalMemory: (id: number) => request<{ ok: boolean }>(`/api/journal/${id}`, { method: 'DELETE' }),
-  reviewJournal: () => request<{ review: string; model_used: string; memory: JournalMemory | null }>(
-    '/api/journal/ai-review', { method: 'POST', body: JSON.stringify({ auto_save: true }) },
+  deleteJournalMemory: (id: number, accountId?: number) =>
+    request<{ ok: boolean }>(`/api/journal/${id}${query({ account_id: accountId })}`, { method: 'DELETE' }),
+  reviewJournal: (payload: JournalReviewInput = { auto_save: true }) =>
+    request<{ review: string; model_used: string; memory: JournalMemory | null }>(
+      '/api/journal/ai-review', { method: 'POST', body: JSON.stringify(payload) },
   ),
 
   getTeamRoster: (signal?: AbortSignal) => request<TeamRosterResponse>('/api/team/roster', { signal }),
@@ -483,7 +921,9 @@ export const api = {
     request<TeamSessionDetail>(`/api/team/sessions/${id}`, { signal }),
   streamTeamChat,
 
-  searchStocks: (q: string) => request<{ items: any[] }>(`/api/stocks/search?q=${encodeURIComponent(q)}`),
+  searchStocks: (q: string, signal?: AbortSignal) =>
+    request<{ items: any[] }>(`/api/stocks/search${query({ q })}`, { signal }),
+  getWatchlist: (signal?: AbortSignal) => request<{ items: WatchlistItem[] }>('/api/watchlist', { signal }),
   addWatchlist: (payload: { symbol: string; name?: string; industry?: string }) =>
     request<any>('/api/watchlist', { method: 'POST', body: JSON.stringify(payload) }),
   removeWatchlist: (symbol: string) =>
@@ -535,7 +975,10 @@ export const api = {
   getSettings: () => request<any>('/api/settings'),
   updateSettings: (payload: any) =>
     request<any>('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }),
-  testLlm: () => request<{ ok: boolean; model: string; reply: string }>('/api/settings/test-llm', { method: 'POST' }),
+  testLlm: (overrides?: LlmTestOverrides) =>
+    request<{ ok: boolean; model: string; reply: string }>('/api/settings/test-llm', {
+      method: 'POST', body: overrides === undefined ? undefined : JSON.stringify(overrides),
+    }),
   getLlmModels: () => request<{ source: string; models: string[] }>('/api/settings/models'),
 }
 

@@ -13,13 +13,17 @@ from sqlalchemy.orm import Session
 from app.api.routes import _trade_execution_lock
 from app.data.market_data import fetch_tencent_quotes, to_tencent_code
 from app.execution.broker import paper_broker
-from app.models.entities import MonitorAlert, MonitorRule, TradeProposal, WatchlistItem
+from app.execution.bridge_client import QmtBridgeClient
+from app.execution.conditional_orders import evaluate_armed_conditions
+from app.execution.live_risk import live_quote_code
+from app.models.entities import ArmedConditionalOrder, MonitorAlert, MonitorRule, TradeProposal, WatchlistItem
 from app.quant.risk import evaluate_trade_risk
 from app.scheduler.jobs import send_webhook_notification
 
 MONITOR_INTERVAL_SECONDS = 15
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 monitor_scan_lock = Lock()
+last_scan_at: datetime | None = None
 
 
 def is_ashare_trading_time(now: datetime | None = None) -> bool:
@@ -140,7 +144,12 @@ def _record_alerts(
     return alerts, triggered
 
 
-def scan_monitor_rules(db: Session, force: bool = False) -> dict[str, Any]:
+def scan_monitor_rules(
+    db: Session, force: bool = False, *, bridge_client: QmtBridgeClient | None = None,
+    split_symbols: set[str] | None = None,
+) -> dict[str, Any]:
+    global last_scan_at
+
     with monitor_scan_lock:
         if not force and not is_ashare_trading_time():
             return {"skipped": True, "reason": "非A股交易时段"}
@@ -148,7 +157,12 @@ def scan_monitor_rules(db: Session, force: bool = False) -> dict[str, Any]:
             select(MonitorRule).where(MonitorRule.status == "ACTIVE").order_by(MonitorRule.id)
         ))
         watchlist = list(db.scalars(select(WatchlistItem)))
+        conditions = db.execute(select(ArmedConditionalOrder.symbol, ArmedConditionalOrder.status).where(
+            ArmedConditionalOrder.status.in_({"ARMED", "PAUSED"}),
+        )).all()
         codes = sorted({to_tencent_code(item.symbol) for item in [*rules, *watchlist]})
+        if conditions and is_ashare_trading_time():
+            codes = sorted(set(codes) | {live_quote_code(symbol) for symbol, status in conditions if status == "ARMED"})
         quotes = fetch_tencent_quotes(codes) if codes else {}
         now = datetime.now(UTC).replace(tzinfo=None)
 
@@ -164,13 +178,22 @@ def scan_monitor_rules(db: Session, force: bool = False) -> dict[str, Any]:
             except Exception:
                 db.rollback()
                 raise
+        result = {
+            "skipped": False,
+            "checked_rules": len(rules),
+            "triggered_rules": triggered,
+            "anomalies": len(alerts) - triggered,
+            "quotes_fetched": len(quotes),
+        }
+        if conditions:
+            condition_scan = evaluate_armed_conditions(
+                db, quotes, now, last_tick_at=last_scan_at, bridge_client=bridge_client, split_symbols=split_symbols,
+            )
+            notifications.extend(("持仓保护条件单", alert.message) for alert in condition_scan.pop("alerts"))
+            result["conditions"] = condition_scan
+        if is_ashare_trading_time(now.replace(tzinfo=UTC)):
+            last_scan_at = now
 
     for title, message in notifications:
         send_webhook_notification(db, title, message)
-    return {
-        "skipped": False,
-        "checked_rules": len(rules),
-        "triggered_rules": triggered,
-        "anomalies": len(alerts) - triggered,
-        "quotes_fetched": len(quotes),
-    }
+    return result

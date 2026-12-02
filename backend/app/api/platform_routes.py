@@ -11,15 +11,16 @@ from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import AfterValidator, BaseModel, Field, FiniteFloat, StringConstraints, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agents.deepseek_engine import _build_client, _chat
+from app.agents.deepseek_engine import EVIDENCE_PROMPT_RULES, _build_client, _chat, evidence_grounded_text
 from app.core.database import get_db
 from app.core.settings_store import get_runtime_settings
 from app.data.market_data import fetch_tencent_quotes, market_data, normalize_symbol, to_tencent_code
-from app.models.entities import DailyBriefing, DeployedStrategy, RealHolding, TradeJournalMemory, TradeOrder
+from app.models.entities import DailyBriefing, DeployedStrategy, ManualTradeRecord, RealHolding, TradeJournalMemory, TradeOrder
+from app.portfolio.context import attach_journal_scope, build_guardian_context, resolve_guardian_account, scoped_journal_query
 from app.quant.backtester import STRATEGY_TEMPLATES
 from app.scheduler import jobs
 
@@ -64,6 +65,7 @@ StrategyParams = Annotated[dict[str, FiniteFloat], AfterValidator(_strategy_para
 ExecutionMode = Literal["NOTIFY_ONLY", "PAPER_AUTO"]
 StrategyStatus = Literal["ACTIVE", "PAUSED"]
 JournalCategory = Literal["DISCIPLINE", "MISTAKE", "WIN_PATTERN", "PREFERENCE"]
+GuardianAccountId = Annotated[int, Field(gt=0, le=2**63 - 1)]
 
 
 class HoldingRow(BaseModel):
@@ -100,6 +102,7 @@ class HoldingImageImport(BaseModel):
 
 class BriefingRequest(BaseModel):
     kind: BriefingKind
+    account_id: GuardianAccountId | None = None
 
 
 class StrategyPatch(BaseModel):
@@ -124,12 +127,25 @@ class JournalCreate(BaseModel):
     content: Content
     symbol: Symbol | Literal[""] = ""
     source: Literal["USER", "AI_REVIEW"] = "USER"
+    account_id: GuardianAccountId | None = None
 
 
 class JournalReviewRequest(BaseModel):
     text: str = Field(default="", max_length=20_000)
     symbol: Symbol | Literal[""] = ""
     auto_save: bool = True
+    account_id: GuardianAccountId | None = None
+
+
+def _guardian_id(db: Session, account_id: int | None) -> int | None:
+    account = resolve_guardian_account(db, account_id)
+    if account is None and account_id is not None:
+        raise HTTPException(status_code=404, detail="守护账户不存在")
+    return account.id if account else None
+
+
+def _briefings_for_account(account_id: int):
+    return select(DailyBriefing).where(func.json_extract(DailyBriefing.summary_json, "$.account_id") == account_id)
 
 
 _PlatformRow = TypeVar("_PlatformRow", RealHolding, DailyBriefing, DeployedStrategy, TradeJournalMemory)
@@ -347,15 +363,17 @@ def import_real_holdings_image(req: HoldingImageImport, db: Session = Depends(ge
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="图片 base64 编码无效") from exc
     cfg = get_runtime_settings(db)
+    model = (cfg["llm_fast_model"] or "deepseek-chat").strip()
+    vision_required = "图片导入需要配置支持视觉的模型，也可使用 CSV 导入或手工录入"
     try:
-        client = _build_client(cfg)
+        client = _build_client(cfg, vision_model=model)
     except Exception as exc:
         raise HTTPException(status_code=422, detail="无法连接图片提取模型，请检查模型配置或改用文本导入") from exc
     if not client:
-        raise HTTPException(status_code=422, detail="图片导入需要配置支持视觉的模型，也可以粘贴持仓文本")
+        raise HTTPException(status_code=422, detail=vision_required)
     try:
         response = client.chat.completions.create(
-            model=cfg["llm_fast_model"] or "deepseek-chat",
+            model=model,
             messages=[
                 {"role": "system", "content": _EXTRACTION_PROMPT},
                 {"role": "user", "content": [
@@ -373,9 +391,13 @@ def import_real_holdings_image(req: HoldingImageImport, db: Session = Depends(ge
 @platform_router.get("/briefings")
 def list_briefings(
     kind: BriefingKind | None = None, limit: int = Query(default=30, ge=1, le=100),
+    account_id: GuardianAccountId | None = None,
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    query = select(DailyBriefing).order_by(DailyBriefing.id.desc()).limit(limit)
+    if account_id is not None:
+        _guardian_id(db, account_id)
+    query = _briefings_for_account(account_id) if account_id is not None else select(DailyBriefing)
+    query = query.order_by(DailyBriefing.id.desc()).limit(limit)
     if kind is not None:
         query = query.where(DailyBriefing.kind == kind)
     return [_serialize(row) for row in db.scalars(query)]
@@ -383,6 +405,9 @@ def list_briefings(
 
 @platform_router.post("/briefings/generate", status_code=201)
 def generate_briefing(req: BriefingRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    if req.account_id is not None:
+        _guardian_id(db, req.account_id)
+        return _serialize(jobs.generate_daily_briefing(db, req.kind, account_id=req.account_id))
     return _serialize(jobs.generate_daily_briefing(db, req.kind))
 
 
@@ -441,21 +466,36 @@ def scan_all_deployed_strategies(db: Session = Depends(get_db)) -> dict[str, Any
 
 
 @platform_router.get("/journal")
-def list_journal(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    return [_serialize(row) for row in db.scalars(select(TradeJournalMemory).order_by(TradeJournalMemory.id.desc()))]
+def list_journal(
+    account_id: GuardianAccountId | None = None, symbol: Symbol | None = None, db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    selected = _guardian_id(db, account_id) if account_id is not None else None
+    query = scoped_journal_query(selected).order_by(TradeJournalMemory.id.desc())
+    if symbol is not None:
+        query = query.where(TradeJournalMemory.symbol == symbol)
+    return [_serialize(row) for row in db.scalars(query)]
 
 
 @platform_router.post("/journal", status_code=201)
 def create_journal_memory(req: JournalCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
-    row = TradeJournalMemory(**req.model_dump())
+    selected = _guardian_id(db, req.account_id) if req.account_id is not None else None
+    row = TradeJournalMemory(**req.model_dump(exclude={"account_id"}))
     db.add(row)
+    if selected is not None:
+        attach_journal_scope(db, row, selected)
     db.commit()
     return _serialize(row)
 
 
 @platform_router.delete("/journal/{memory_id}")
-def delete_journal_memory(memory_id: int, db: Session = Depends(get_db)) -> dict[str, bool]:
-    db.delete(_get_row(db, TradeJournalMemory, memory_id, "交易日记不存在"))
+def delete_journal_memory(
+    memory_id: int, account_id: GuardianAccountId | None = None, db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    selected = _guardian_id(db, account_id) if account_id is not None else None
+    row = db.scalar(scoped_journal_query(selected).where(TradeJournalMemory.id == memory_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail="交易日记不存在")
+    db.delete(row)
     db.commit()
     return {"ok": True}
 
@@ -465,38 +505,69 @@ def review_journal(
     req: JournalReviewRequest | None = None, db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     req = req or JournalReviewRequest()
-    orders_query = select(TradeOrder).order_by(TradeOrder.id.desc()).limit(20)
-    memories_query = select(TradeJournalMemory).order_by(TradeJournalMemory.id.desc()).limit(5)
-    if req.symbol:
-        orders_query = orders_query.where(TradeOrder.symbol == req.symbol)
-        memories_query = memories_query.where(TradeJournalMemory.symbol.in_(("", req.symbol)))
-    orders = [
-        {"date": order.trade_date, "symbol": order.symbol, "side": order.side, "quantity": order.quantity,
-         "price": order.fill_price}
-        for order in db.scalars(orders_query)
-    ]
-    memories = [
-        {"title": memory.title, "content": memory.content, "source": memory.source}
-        for memory in db.scalars(memories_query)
-    ]
+    selected = _guardian_id(db, req.account_id)
+    evidence = None
+    order_label = "模拟成交"
+    if selected is None:
+        orders_query = select(TradeOrder).order_by(TradeOrder.id.desc()).limit(20)
+        memories_query = scoped_journal_query(None).order_by(TradeJournalMemory.id.desc()).limit(5)
+        if req.symbol:
+            orders_query = orders_query.where(TradeOrder.symbol == req.symbol)
+            memories_query = memories_query.where(TradeJournalMemory.symbol.in_(("", req.symbol)))
+        orders = [
+            {"date": order.trade_date, "symbol": order.symbol, "side": order.side, "quantity": order.quantity,
+             "price": order.fill_price}
+            for order in db.scalars(orders_query)
+        ]
+        memories = [
+            {"title": memory.title, "content": memory.content, "source": memory.source}
+            for memory in db.scalars(memories_query)
+        ]
+    else:
+        order_label = "已入账成交"
+        evidence = build_guardian_context(db, selected, symbol=req.symbol or None)
+        fills_query = select(ManualTradeRecord).filter_by(account_id=selected).order_by(
+            ManualTradeRecord.trade_date.desc(), ManualTradeRecord.trade_time.desc(), ManualTradeRecord.id.desc(),
+        ).limit(20)
+        if req.symbol:
+            fills_query = fills_query.where(ManualTradeRecord.symbol == req.symbol)
+        orders = [
+            {"date": order.trade_date, "trade_time": order.trade_time, "symbol": order.symbol,
+             "side": order.side, "quantity": order.quantity, "price": order.price, "record_id": order.id}
+            for order in db.scalars(fills_query)
+        ]
+        memories = evidence.pop("memories")
     buys = sum(order["side"] == "BUY" for order in orders)
-    summary = f"最近有 {len(orders)} 笔模拟成交，买入 {buys} 笔，卖出 {len(orders) - buys} 笔。" if orders else "暂无模拟成交可供复盘。"
+    sells = sum(order["side"] == "SELL" for order in orders)
+    summary = f"最近有 {len(orders)} 笔{order_label}，买入 {buys} 笔，卖出 {sells} 笔。" if orders else f"暂无{order_label}可供复盘。"
     review = f"## 交易纪律复盘\n\n{summary}\n\n- 交易前记录入场依据、失效条件和计划仓位。\n- 交易后核对实际执行与计划，复盘出现偏差的原因。"
+    if selected is not None and orders:
+        last_order = orders[0]
+        review += f"\n- 最近入账成交 #{last_order['record_id']} · {last_order['date']} · {last_order['symbol']} · {last_order['quantity']} 股。"
     if memories:
         review += f"\n- 对照最近的日记《{memories[0]['title']}》，记录一次执行结果。"
+    if evidence and evidence["risk"]:
+        gaps = sum(row["status"] != "OK" or row["completeness"] != "COMPLETE" for row in evidence["risk"])
+        review += f"\n- 风险证据有 {gaps} 项覆盖缺口。"
     cfg = get_runtime_settings(db)
+    db.rollback()
     model = cfg["llm_fast_model"] or "deepseek-chat"
     model_used = "rule-engine"
     try:
         client = _build_client(cfg)
         if client:
-            context = json.dumps({"orders": orders, "memories": memories, "user_notes": req.text}, ensure_ascii=False)
+            context = {"orders": orders, "memories": memories, "user_notes": req.text}
+            if evidence is not None:
+                context["guardian"] = evidence
             answer = _chat(
                 client, model,
-                "你是交易纪律复盘助手。仅依据给定的模拟成交和日记，输出简短中文 Markdown。"
-                "总结可核实的习惯、证据不足之处与一条下次可执行的改进，勿生成买卖指令。",
-                context,
+                f"你是交易纪律复盘助手。仅依据给定的{order_label}、日记和已入库证据，输出简短中文 Markdown。"
+                "总结可核实的习惯、证据不足之处与一条下次可执行的改进，勿生成买卖指令。"
+                + EVIDENCE_PROMPT_RULES,
+                json.dumps(context, ensure_ascii=False),
             )
+            if evidence is not None:
+                answer = evidence_grounded_text(answer, evidence["evidence_refs"])
             if answer:
                 review, model_used = answer, model
     except Exception:
@@ -507,5 +578,7 @@ def review_journal(
             title="交易纪律复盘", content=review, category="DISCIPLINE", symbol=req.symbol, source="AI_REVIEW",
         )
         db.add(memory)
+        if selected is not None:
+            attach_journal_scope(db, memory, selected)
         db.commit()
     return {"review": review, "model_used": model_used, "memory": _serialize(memory) if memory is not None else None}

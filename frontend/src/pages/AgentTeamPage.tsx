@@ -1,22 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import {
-  ArrowUp, ArrowUpRight, AtSign, Briefcase, CheckCircle2, ChevronDown, Circle, CircleAlert,
+  ArrowUp, ArrowUpRight, AtSign, Bell, Briefcase, CheckCircle2, ChevronDown, Circle, CircleAlert,
   ClipboardList, Filter, FlaskConical, FolderOpen, LineChart, ListTree, MessageSquare,
-  PanelLeft, PanelRight, Plus, ShieldCheck, Square, Trash2, Users, Wrench,
+  PanelLeft, PanelRight, Plus, Radar, ShieldCheck, Square, Trash2, Users, Wrench,
 } from 'lucide-react'
 import {
-  api, type TeamArtifact, type TeamMessage, type TeamPlanEvent, type TeamRosterResponse,
+  api, type TeamArtifact, type TeamCard, type TeamMessage, type TeamPlanEvent, type TeamRosterResponse,
   type TeamSession, type TeamSessionDetail,
 } from '../api/client'
 import { MarkdownView } from '../components/MarkdownView'
-import { TeamCards } from '../components/TeamCards'
-import type { StrategyFocus } from './StrategyLabPage'
+import { TeamArtifactDialog, TeamCards } from '../components/TeamCards'
+import { WorkbenchDialog } from '../components/WorkbenchDialog'
+import { secondaryButton } from '../components/workbenchStyles'
+import type { RouteNavigate } from '../navigation'
 
 interface AgentTeamPageProps {
   watchlistSymbols: Set<string>
   onOpenStock: (symbol: string) => void
-  onNavigate: (tab: string, focus?: StrategyFocus) => void
+  onNavigate: RouteNavigate
   onChanged: () => void | Promise<void>
 }
 
@@ -40,10 +42,9 @@ const toolNames: Record<string, string> = {
 }
 
 const starters = [
-  { icon: LineChart, prompt: '帮我分析一下 600206 有研新材，顺便用双均线策略回测近 120 交易日表现' },
-  { icon: Filter, prompt: '按低估稳健白马帮我选 5 只 A 股，并说明推荐理由' },
+  { icon: LineChart, prompt: '检查 600206 有研新材的行情与技术风险，并标明数据覆盖缺口' },
+  { icon: FlaskConical, prompt: '用双均线策略回测 600206 有研新材近 120 个交易日的最大回撤' },
   { icon: ListTree, prompt: '复盘一下我的自选股当前强弱和风险' },
-  { icon: ShieldCheck, prompt: '@风控官 检查我当前账户持仓和可用资金情况' },
 ]
 
 const mentions = [
@@ -51,11 +52,13 @@ const mentions = [
   { alias: '@策略专家', role: 'strategy_agent' }, { alias: '@风控官', role: 'risk_officer' },
 ]
 
-const artifactTypes: Record<string, { label: string; tab: string; icon: typeof LineChart }> = {
-  stock_snapshot: { label: '行情快照', tab: 'stock-lab', icon: LineChart },
-  screener_result: { label: '选股结果', tab: 'screener', icon: Filter },
-  backtest_run: { label: '策略回测', tab: 'strategy-lab', icon: FlaskConical },
-  trade_proposal: { label: '交易提案', tab: 'trade-desk', icon: Briefcase },
+const artifactTypes: Record<string, { label: string; icon: typeof LineChart }> = {
+  stock_snapshot: { label: '行情快照', icon: LineChart },
+  screener_result: { label: '历史筛选结果', icon: Filter },
+  backtest_run: { label: '策略回测', icon: FlaskConical },
+  trade_proposal: { label: '模拟交易提案', icon: Briefcase },
+  monitor_rule: { label: '监控规则', icon: Bell },
+  market_radar: { label: '市场雷达', icon: Radar },
 }
 
 const taskStates = {
@@ -85,7 +88,10 @@ function useResponsivePane(query: string) {
 
 const mentionAtCaret = /@([^\s@，。！？、,.!?]*)$/
 
-function ChatMessage({ message, ...actions }: { message: TeamMessage } & AgentTeamPageProps) {
+function ChatMessage({ message, ...actions }: {
+  message: TeamMessage
+  onInspect: (card: TeamCard) => void
+} & AgentTeamPageProps) {
   const user = message.sender_role === 'user'
   const { icon: Icon, color } = agentMeta(message.sender_role)
 
@@ -103,7 +109,7 @@ function ChatMessage({ message, ...actions }: { message: TeamMessage } & AgentTe
           </time>
         </header>
         <div className={`space-y-3 rounded-xl border border-zinc-200 px-3.5 py-3 sm:px-4 ${user ? 'bg-[#EFF6FF]' : 'bg-white'}`}>
-          <MarkdownView text={message.content.replace(/\bPAPER_MANUAL\b/g, '人工确认模拟账本')} />
+          <div className="font-num"><MarkdownView text={message.content.replace(/\bPAPER_MANUAL\b/g, '人工确认模拟账本')} /></div>
           {message.tool_calls.length > 0 && (
             <div className="space-y-1.5">
               {message.tool_calls.map((call, index) => (
@@ -113,7 +119,7 @@ function ChatMessage({ message, ...actions }: { message: TeamMessage } & AgentTe
                     <ChevronDown size={13} strokeWidth={1.5} className="group-open:rotate-180" aria-hidden="true" />
                   </summary>
                   <div className="mt-1 border-l border-zinc-200 px-2 py-1 leading-relaxed">
-                    <p className="whitespace-pre-wrap break-words">{call.summary}</p>
+                    <p className="font-num whitespace-pre-wrap break-words">{call.summary}</p>
                   </div>
                 </details>
               ))}
@@ -126,7 +132,11 @@ function ChatMessage({ message, ...actions }: { message: TeamMessage } & AgentTe
   )
 }
 
-export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigate, onChanged }: AgentTeamPageProps & { active: boolean }) {
+export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigate, onChanged, accountScopedStockView }: AgentTeamPageProps & {
+  active: boolean
+  accountScopedStockView: boolean
+}) {
+  const [opened, setOpened] = useState(active)
   const [roster, setRoster] = useState<TeamRosterResponse | null>(null)
   const [rosterError, setRosterError] = useState('')
   const [sessions, setSessions] = useState<TeamSession[]>([])
@@ -142,6 +152,9 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const [mentionIndex, setMentionIndex] = useState(0)
   const [leftOpen, setLeftOpen] = useResponsivePane('(min-width: 1024px)')
   const [showRightPane, setShowRightPane] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<TeamSession | null>(null)
+  const [selectedArtifact, setSelectedArtifact] = useState<{ card: TeamCard; createdAt?: string } | null>(null)
+  const [recoverySessionId, setRecoverySessionId] = useState<number | null>(null)
   const operation = useRef<AbortController | null>(null)
   const stream = useRef<AbortController | null>(null)
   const nextLocalMessageId = useRef(-1)
@@ -150,12 +163,17 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const composer = useRef<HTMLTextAreaElement>(null)
 
   const canSend = !sessionBusy && !streaming
+  const canCompose = canSend && recoverySessionId === null
   const canStop = streaming && !!stream.current && !stream.current.signal.aborted
   const activeSession = room?.session
   const workspaceCount = tasks.length + (room?.artifacts.length ?? 0)
   const mentionMatch = mentionCaret === null ? null : mentionAtCaret.exec(draft.slice(0, mentionCaret))
   const matchingMentions = mentionMatch ? mentions.filter(({ alias }) => alias.startsWith(mentionMatch[0])) : []
   const selectedMention = matchingMentions.length ? matchingMentions[mentionIndex % matchingMentions.length] : undefined
+
+  useEffect(() => {
+    if (active) setOpened(true)
+  }, [active])
 
   useEffect(() => {
     if (!active) return
@@ -168,12 +186,16 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   }, [active])
 
   useEffect(() => {
+    if (!opened) return
     const controller = new AbortController()
     const { signal } = controller
     api.listTeamSessions(signal).then(async (items) => {
       if (signal.aborted) return
       setSessions(items)
-      if (items.length) setRoom(await api.getTeamSession(items[0].id, signal))
+      if (items.length) {
+        const saved = await api.getTeamSession(items[0].id, signal)
+        if (!signal.aborted) setRoom(saved)
+      }
     }).catch((err) => {
       if (!signal.aborted) setError(errorMessage(err))
     }).finally(() => {
@@ -184,7 +206,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
       operation.current?.abort()
       stream.current?.abort()
     }
-  }, [])
+  }, [opened])
 
   useEffect(() => {
     const pane = messagesRef.current
@@ -198,6 +220,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     setThought('')
     setDraft('')
     setMentionCaret(null)
+    setRecoverySessionId(null)
     if (!window.matchMedia('(min-width: 1024px)').matches) setLeftOpen(false)
   }
 
@@ -226,14 +249,14 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   }
 
   function selectSession(id: number) {
-    if (id === activeSession?.id) return
+    if (id === activeSession?.id && id !== recoverySessionId) return
     return sessionAction(async (signal) => enterRoom(await api.getTeamSession(id, signal)))
   }
 
   function removeSession(session: TeamSession) {
-    if (!canSend || operation.current || !window.confirm(`删除「${session.title}」及其对话记录？`)) return
     return sessionAction(async (signal) => {
       await api.deleteTeamSession(session.id, signal)
+      setDeleteTarget(null)
       const remaining = sessions.filter(({ id }) => id !== session.id)
       setSessions(remaining)
       if (session.id !== activeSession?.id) return
@@ -244,7 +267,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   async function send(text: string) {
     const message = text.trim()
-    if (!message || !canSend || operation.current) return
+    if (!message || !canCompose || operation.current) return
     const controller = new AbortController()
     const streamController = new AbortController()
     operation.current = controller
@@ -322,13 +345,18 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         setActivity('正在同步会话记录')
         try {
           const saved = await api.getTeamSession(id, signal)
-          setRoom(saved)
-          setSessions((items) => [saved.session, ...items.filter((session) => session.id !== saved.session.id)])
-          if (!completed && !saved.messages.some((item) => item.id > lastSavedMessageId && item.sender_role === 'user' && item.content === message)) {
-            setDraft(message)
+          if (!signal.aborted) {
+            setRoom(saved)
+            setSessions((items) => [saved.session, ...items.filter((session) => session.id !== saved.session.id)])
+            if (!completed && !saved.messages.some((item) => item.id > lastSavedMessageId && item.sender_role === 'user' && item.content === message)) {
+              setDraft(message)
+            }
           }
         } catch (err) {
-          if (!signal.aborted) failure = [failure, `同步会话失败：${errorMessage(err)}`].filter(Boolean).join(' ')
+          if (!signal.aborted) {
+            setRecoverySessionId(id)
+            failure = [failure, `同步会话失败：${errorMessage(err)}`].filter(Boolean).join(' ')
+          }
         }
       }
       operation.current = null
@@ -346,7 +374,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   function insertMention(alias: string) {
     const input = composer.current
-    if (!input || !canSend) return
+    if (!input || !canCompose) return
     const { selectionStart, selectionEnd } = input
     const prefix = draft.slice(0, selectionStart)
     const partial = selectionStart === selectionEnd ? mentionAtCaret.exec(prefix) : null
@@ -377,16 +405,29 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   }
 
   function openArtifact(artifact: TeamArtifact) {
-    const type = artifactTypes[artifact.artifact_type]
-    if (type?.tab === 'stock-lab') onOpenStock(artifact.payload.symbol || artifact.ref_id)
-    else if (type?.tab === 'strategy-lab') {
-      const { run_id, symbol, stock_name, strategy_id } = artifact.payload
-      onNavigate(type.tab, { runId: Number(run_id || artifact.ref_id), symbol, stockName: stock_name, strategyId: strategy_id })
-    } else if (type) onNavigate(type.tab)
+    const data = { ...artifact.payload }
+    if (artifact.artifact_type === 'stock_snapshot' && !data.symbol) data.symbol = artifact.ref_id
+    if (artifact.artifact_type === 'backtest_run') data.run_id = Number(data.run_id || artifact.ref_id)
+    if (artifact.artifact_type === 'trade_proposal' && !data.id) data.id = Number(artifact.ref_id)
+    setSelectedArtifact({
+      card: { type: artifact.artifact_type, title: artifact.title, data },
+      createdAt: artifact.created_at,
+    })
   }
 
   return (
-    <section aria-label="AI 投研团队" className="relative isolate flex h-[calc(100dvh-5rem)] min-h-[25rem] rounded-xl border border-zinc-200 bg-[#F8FAFC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] md:h-[calc(100dvh-6.5rem)]">
+    <section aria-label="AI 投研团队" className="relative isolate flex h-[calc(100dvh-9rem)] min-h-[30rem] min-w-0 rounded-xl border border-zinc-200 bg-[#F8FAFC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] md:h-[calc(100dvh-10rem)]">
+      {active && selectedArtifact && <TeamArtifactDialog {...selectedArtifact} watchlistSymbols={watchlistSymbols}
+        onOpenStock={onOpenStock} onNavigate={onNavigate} onChanged={onChanged} onClose={() => setSelectedArtifact(null)} />}
+      {active && deleteTarget && (
+        <WorkbenchDialog title="删除投研会话" busy={sessionBusy} error={error} onClose={() => { setDeleteTarget(null); setError('') }}>
+          <p className="break-words text-sm text-zinc-700">删除「{deleteTarget.title}」及其对话记录？</p>
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button type="button" className={secondaryButton} disabled={sessionBusy} onClick={() => { setDeleteTarget(null); setError('') }}>取消</button>
+            <button type="button" className={`${secondaryButton} border-red-200 text-red-700 hover:bg-red-50`} disabled={sessionBusy} onClick={() => void removeSession(deleteTarget)}>删除会话</button>
+          </div>
+        </WorkbenchDialog>
+      )}
       {leftOpen && (
         <>
           <button type="button" aria-label="关闭会话侧栏" onClick={() => setLeftOpen(false)} className="absolute inset-0 z-10 bg-slate-900/15 lg:hidden" />
@@ -408,7 +449,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                         <MessageSquare size={14} strokeWidth={1.5} className="shrink-0" aria-hidden="true" />
                         <span className="truncate" title={session.title}>{session.title}</span>
                       </button>
-                      <button type="button" aria-label={`删除会话 ${session.title}`} className="mr-0.5 flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-500 hover:bg-red-50 hover:text-red-700 focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:opacity-30 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100" onClick={() => void removeSession(session)} disabled={!canSend}>
+                      <button type="button" aria-label={`删除会话 ${session.title}`} className="mr-0.5 flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-500 hover:bg-red-50 hover:text-red-700 focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:opacity-30 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100" onClick={() => { setError(''); setDeleteTarget(session) }} disabled={!canSend}>
                         <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
                       </button>
                     </li>
@@ -439,7 +480,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                       return (
                         <li key={role}>
                           {alias ? (
-                            <button type="button" disabled={!canSend} title={`插入 ${alias}`} className={`${itemClass} enabled:cursor-pointer enabled:hover:bg-[#EFF6FF] focus-visible:outline-2 focus-visible:outline-[#1D4ED8]`} onClick={() => {
+                            <button type="button" disabled={!canCompose} title={`插入 ${alias}`} className={`${itemClass} enabled:cursor-pointer enabled:hover:bg-[#EFF6FF] focus-visible:outline-2 focus-visible:outline-[#1D4ED8]`} onClick={() => {
                               if (!window.matchMedia('(min-width: 1024px)').matches) setLeftOpen(false)
                               insertMention(alias)
                             }}>
@@ -479,7 +520,8 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         }} className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-[#F8FAFC]">
           {room?.messages.length ? (
             <div className="mx-auto max-w-[58rem] space-y-5 p-3" aria-live="polite">
-              {room.messages.map((message) => <ChatMessage key={message.id} message={message} watchlistSymbols={watchlistSymbols} onOpenStock={onOpenStock} onNavigate={onNavigate} onChanged={onChanged} />)}
+              {room.messages.map((message) => <ChatMessage key={message.id} message={message} watchlistSymbols={watchlistSymbols} onOpenStock={onOpenStock} onNavigate={onNavigate} onChanged={onChanged}
+                onInspect={(card) => setSelectedArtifact({ card })} />)}
             </div>
           ) : sessionBusy ? (
             <div role="status" className="mx-auto max-w-[58rem] space-y-3 p-3" aria-label="正在加载会话">
@@ -494,9 +536,9 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                 <p className="mt-1 text-sm leading-relaxed text-zinc-600">发起一项研究，或用 @ 指定成员。</p>
                 <div className="mt-4 grid gap-2">
                   {starters.map(({ icon: Icon, prompt }) => (
-                    <button key={prompt} type="button" disabled={!canSend} onClick={() => void send(prompt)} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-left text-xs leading-relaxed text-zinc-700 transition-colors hover:border-[#1D4ED8] hover:bg-[#EFF6FF] focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50">
+                    <button key={prompt} type="button" disabled={!canCompose} onClick={() => void send(prompt)} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-left text-xs leading-relaxed text-zinc-700 transition-colors hover:border-[#1D4ED8] hover:bg-[#EFF6FF] focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50">
                       <Icon size={16} strokeWidth={1.5} className="shrink-0 text-[#1D4ED8]" aria-hidden="true" />
-                      <span className="min-w-0 flex-1">{prompt}</span>
+                      <span className="font-num min-w-0 flex-1">{prompt}</span>
                       <ArrowUpRight size={14} strokeWidth={1.5} className="shrink-0 text-zinc-500" aria-hidden="true" />
                     </button>
                   ))}
@@ -508,7 +550,10 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
         <div className="relative shrink-0 overflow-visible border-t border-zinc-200">
           {streaming && <div role="status" className="flex items-center gap-2 border-b border-zinc-200 bg-[#EFF6FF] px-3 py-2 text-xs text-[#1D4ED8]"><span className="size-1.5 shrink-0 rounded-full bg-[#1D4ED8] motion-safe:animate-pulse" /><span className="truncate">{activity}</span></div>}
-          {error && <p role="alert" className="border-b border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">{error}</p>}
+          {(error || recoverySessionId !== null) && !deleteTarget && <div className="flex flex-wrap items-center gap-2 border-b border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            {error && <p role="alert" className="min-w-0 flex-1 break-words">{error}</p>}
+            {recoverySessionId !== null && <button type="button" className={secondaryButton} disabled={sessionBusy} onClick={() => void selectSession(recoverySessionId)}>重新读取会话</button>}
+          </div>}
           <form onSubmit={(event) => { event.preventDefault(); void send(draft) }} className="mx-auto max-w-[58rem] p-3">
             <label htmlFor="team-composer" className="mb-1.5 block text-xs font-semibold text-zinc-700">投研指令</label>
             <div className="relative flex items-end gap-2 overflow-visible">
@@ -526,22 +571,23 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                   })}
                 </ul>
               )}
-              <textarea id="team-composer" ref={composer} rows={2} disabled={!canSend} value={draft} aria-autocomplete="list" aria-controls={selectedMention ? 'team-mentions' : undefined} aria-activedescendant={selectedMention ? `team-mention-${selectedMention.role}` : undefined} onChange={(event) => {
+              <textarea id="team-composer" ref={composer} rows={2} disabled={!canCompose} value={draft} aria-autocomplete="list" aria-controls={selectedMention ? 'team-mentions' : undefined} aria-activedescendant={selectedMention ? `team-mention-${selectedMention.role}` : undefined} onChange={(event) => {
                 setDraft(event.target.value)
                 setMentionCaret(event.target.selectionStart)
                 setMentionIndex(0)
-              }} onSelect={(event) => setMentionCaret(event.currentTarget.selectionStart)} onBlur={() => setMentionCaret(null)} onKeyDown={handleComposerKey} placeholder="输入股票代码、选股条件或回测指令" className="max-h-36 min-h-12 min-w-0 flex-1 resize-y rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-sm leading-relaxed outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/20 disabled:bg-slate-50" />
+              }} onSelect={(event) => setMentionCaret(event.currentTarget.selectionStart)} onBlur={() => setMentionCaret(null)} onKeyDown={handleComposerKey} placeholder="输入股票代码、排雷问题或回测指令" className="font-num max-h-36 min-h-12 min-w-0 flex-1 resize-y rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-sm leading-relaxed outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/20 disabled:bg-slate-50" />
               {streaming ? (
                 <button type="button" disabled={!canStop} onClick={() => { stream.current?.abort(); setActivity('正在停止协作') }} className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-sm font-semibold text-zinc-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50">
                   <Square size={14} strokeWidth={1.5} aria-hidden="true" /> 停止
                 </button>
               ) : (
-                <button type="submit" disabled={!draft.trim() || !canSend} className={`${primaryButton} shrink-0`}><ArrowUp size={16} strokeWidth={1.5} aria-hidden="true" /> 发送</button>
+                <button type="submit" disabled={!draft.trim() || !canCompose} className={`${primaryButton} shrink-0`}><ArrowUp size={16} strokeWidth={1.5} aria-hidden="true" /> 发送</button>
               )}
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-500">
               <span>Enter 发送 · Shift+Enter 换行</span>
               <span className="inline-flex items-center gap-1"><AtSign size={12} strokeWidth={1.5} aria-hidden="true" /> 指定成员</span>
+              {accountScopedStockView && <span>所选账户的持仓与纪律记录见「个股深度排雷」</span>}
             </div>
           </form>
         </div>
@@ -566,8 +612,8 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                         <Icon size={15} strokeWidth={1.5} className={`mt-0.5 shrink-0 ${color}`} aria-hidden="true" />
                         <div className="min-w-0 flex-1 space-y-1 text-xs leading-relaxed">
                           <div className="flex flex-wrap justify-between gap-x-2"><span className="font-semibold text-zinc-800">{roster?.roster[task.agent]?.name || agentMeta(task.agent).name}</span><span className="text-zinc-500">{label}</span></div>
-                          <p className="break-words text-zinc-600">{task.instruction}</p>
-                          {task.summary && <p className="break-words text-zinc-500">{task.summary}</p>}
+                          <p className="font-num break-words text-zinc-600">{task.instruction}</p>
+                          {task.summary && <p className="font-num break-words text-zinc-500">{task.summary}</p>}
                         </div>
                       </li>
                     )

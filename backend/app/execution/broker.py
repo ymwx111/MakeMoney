@@ -2,11 +2,36 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Any
+from threading import Lock
+from typing import TYPE_CHECKING, Any
 from sqlalchemy.orm import Session
 
 from app.models.entities import AccountState, Position, TradeOrder, TradeProposal
 from app.quant.risk import evaluate_trade_risk
+
+if TYPE_CHECKING:
+    from app.execution.bridge_client import QmtBridgeClient
+
+
+_active_bridges: set[QmtBridgeClient] = set()
+_active_bridges_lock = Lock()
+
+
+def register_active_bridge(client: QmtBridgeClient) -> None:
+    with _active_bridges_lock:
+        _active_bridges.add(client)
+
+
+def unregister_active_bridge(client: QmtBridgeClient) -> None:
+    with _active_bridges_lock:
+        _active_bridges.discard(client)
+
+
+def close_active_bridges() -> None:
+    with _active_bridges_lock:
+        clients = list(_active_bridges)
+    for client in clients:
+        client.close()
 
 
 class BrokerAdapter(ABC):

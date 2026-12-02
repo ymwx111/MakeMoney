@@ -1,35 +1,70 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowUpRight, BellPlus, Check, X, Info, Plus, RotateCcw, ShieldAlert, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react'
-import { api, fmtChinaTime, fmtPct, fmtYuan, formatProposalSource, pctClass, type AccountSummary, type JournalCategory, type JournalMemory, type RealHolding, type RiskCheckItem, type TradeProposal } from '../api/client'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { Check, X, Info, Plus, RotateCcw, ShieldAlert, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
+import { api, fmtChinaTime, fmtPct, fmtYuan, formatProposalSource, pctClass, type AccountSummary, type GuardianAccount, type GuardianManualTrade, type JournalCategory, type JournalMemory, type OrderIntent, type RiskCheckItem, type TradeProposal } from '../api/client'
 import { MarkdownView } from '../components/MarkdownView'
 import { RiskChecks } from '../components/RiskChecks'
-import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
+import { StockSearchSelect } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
-import { fieldClass, formatMonitorRuleText, MonitorRuleDialog, primaryButton, secondaryButton, selectClass, tabClass, WorkbenchDialog } from './MonitorPage'
+import { WorkbenchDialog } from '../components/WorkbenchDialog'
+import { fieldClass, panelClass, primaryButton, secondaryButton, selectClass, tabClass } from '../components/workbenchStyles'
+import { executionIntentLabels, formatMonitorRuleText } from '../monitorFormat'
+import type { RouteNavigate, TradeDeskTab } from '../navigation'
 
 const tradeTabs = {
-  paper: '虚拟模拟盘与信号',
-  holdings: '我的实盘持仓（只看不下单）',
-  journal: '交易纪律复盘与 AI 记忆',
+  ledger: '守护账户账本',
+  journal: '纪律复盘与交易记忆',
+  paper: '独立模拟账',
 } as const
 
-export function TradeDeskPage({ onChanged, onOpenStock, onMonitorChanged }: {
+export function TradeDeskPage({ onChanged, accountId, onNavigate, initialTab = 'ledger' }: {
   onChanged: () => void | Promise<void>
-  onOpenStock: (symbol: string) => void
-  onMonitorChanged: () => void
+  accountId?: number
+  onNavigate?: RouteNavigate
+  initialTab?: TradeDeskTab
 }) {
-  const [tab, setTab] = useState<keyof typeof tradeTabs>('paper')
+  const [tab, setTab] = useState<TradeDeskTab>(initialTab)
+  const [accounts, setAccounts] = useState<GuardianAccount[]>()
+  const [scopeId, setScopeId] = useState(accountId)
+  const [accountError, setAccountError] = useState(false)
+  const account = accounts?.find((item) => item.id === scopeId)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    api.getGuardianAccounts(controller.signal).then((rows) => {
+      if (controller.signal.aborted) return
+      const supported = rows.filter((row) => row.mode !== 'PAPER')
+      setAccounts(supported)
+      setScopeId((current) => supported.some((row) => row.id === current) ? current : supported[0]?.id)
+    }).catch(() => {
+      if (!controller.signal.aborted) setAccountError(true)
+    })
+    return () => controller.abort()
+  }, [])
 
   return <div className="space-y-5">
-    <h1 className="text-xl font-semibold tracking-tight">账本与复盘</h1>
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <h1 className="text-xl font-semibold tracking-tight">账本与纪律复盘</h1>
+      {tab !== 'paper' && accounts && accounts.length > 0 && <label className="flex items-center gap-2 text-sm font-medium text-zinc-700">
+        守护账户
+        <select aria-label="账本守护账户" className="max-w-52 rounded-lg border border-zinc-200 bg-white px-2 py-2 text-sm" value={scopeId ?? ''} onChange={(event) => setScopeId(event.target.value ? Number(event.target.value) : undefined)}>
+          {tab === 'journal' && <option value="">历史交易记忆</option>}
+          {accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select>
+      </label>}
+    </header>
     <div role="group" aria-label="账本与复盘分类" className="flex flex-wrap gap-1 border-b border-zinc-200">
       {(Object.keys(tradeTabs) as (keyof typeof tradeTabs)[]).map((key) => (
-        <button key={key} type="button" aria-pressed={tab === key} className={tabClass(tab === key)} onClick={() => setTab(key)}>{tradeTabs[key]}</button>
+        <button key={key} type="button" aria-pressed={tab === key} className={tabClass(tab === key)} onClick={() => {
+          if (key === 'ledger' && !scopeId) setScopeId(accounts?.[0]?.id)
+          setTab(key)
+        }}>{tradeTabs[key]}</button>
       ))}
     </div>
-    <div hidden={tab !== 'paper'}><PaperDesk onChanged={onChanged} /></div>
-    {tab === 'holdings' && <HoldingsDesk onOpenStock={onOpenStock} onMonitorChanged={onMonitorChanged} />}
-    {tab === 'journal' && <JournalDesk />}
+    {tab === 'paper' && <PaperDesk onChanged={onChanged} />}
+    {tab === 'ledger' && (account ? <GuardianLedger key={account.id} account={account} onNavigate={onNavigate} />
+      : <p className={`px-4 py-8 text-sm text-zinc-600 ${panelClass}`}>{accountError ? '暂时无法读取守护账户' : !accounts ? '正在读取守护账户…' : '暂无守护账户'}</p>)}
+    {tab === 'journal' && (account || accounts ? <JournalDesk key={account?.id ?? 'legacy'} accountId={account?.id} canReview={!!account || accounts?.length === 0} />
+      : <p className={`px-4 py-8 text-sm text-zinc-600 ${panelClass}`}>{accountError ? '暂时无法确认复盘账户' : '正在读取守护账户…'}</p>)}
   </div>
 }
 
@@ -152,7 +187,7 @@ function PaperDesk({ onChanged }: { onChanged: () => void | Promise<void> }) {
     <div className="space-y-6">
       <div className="flex items-start gap-2.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-slate-700">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" aria-hidden="true" />
-        <p><strong className="text-blue-900">虚拟模拟盘模式：</strong>当前所有交易均为本地模拟记账（初始资金 ¥500,000），不涉及真实资金；严格执行 A 股 T+1 与硬风控规则。</p>
+        <p><strong className="text-blue-900">本地模拟账</strong> · 初始资金 <span className="font-num">¥500,000</span>，执行 A 股 <span className="font-num">T+1</span> 与风控规则。</p>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -205,7 +240,7 @@ function PaperDesk({ onChanged }: { onChanged: () => void | Promise<void> }) {
           <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-[#1D4ED8]" />
-              <h2 className="text-sm font-semibold text-zinc-900">待人工确认交易提案 ({pending.length})</h2>
+              <h2 className="text-sm font-semibold text-zinc-900">待人工确认交易提案 <span className="font-num">({pending.length})</span></h2>
             </div>
           </div>
 
@@ -365,14 +400,14 @@ function PaperDesk({ onChanged }: { onChanged: () => void | Promise<void> }) {
 
       {/* Current Positions */}
       <div className="rounded-xl border border-zinc-200 bg-white">
-        <div className="border-b border-zinc-200 px-5 py-3 text-sm font-semibold text-zinc-900">当前持仓（含 A 股 T+1 可卖股数）</div>
+        <div className="border-b border-zinc-200 px-5 py-3 text-sm font-semibold text-zinc-900">当前持仓（含 A 股 <span className="font-num">T+1</span> 可卖股数）</div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-zinc-200 bg-slate-50 text-zinc-500">
                 <th className="px-4 py-2.5">标的</th>
                 <th className="px-3 py-2.5 text-right">总持仓</th>
-                <th className="px-3 py-2.5 text-right">T+1可卖</th>
+                <th className="px-3 py-2.5 text-right"><span className="font-num">T+1</span> 可卖</th>
                 <th className="px-3 py-2.5 text-right">持仓成本</th>
                 <th className="px-3 py-2.5 text-right">最新价</th>
                 <th className="px-3 py-2.5 text-right">市值</th>
@@ -462,294 +497,98 @@ function PaperDesk({ onChanged }: { onChanged: () => void | Promise<void> }) {
   )
 }
 
-const deskCard = 'min-w-0 rounded-xl border border-zinc-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
+const deskCard = panelClass
 
-function HoldingsDesk({ onOpenStock, onMonitorChanged }: { onOpenStock: (symbol: string) => void; onMonitorChanged: () => void }) {
-  const { showToast } = useToast()
-  const [holdings, setHoldings] = useState<RealHolding[] | null>(null)
-  const [loadError, setLoadError] = useState(false)
-  const [editor, setEditor] = useState<'manual' | 'import'>()
-  const [stopStock, setStopStock] = useState<SelectedStock>()
-  const [deletion, setDeletion] = useState<RealHolding>()
-  const [deleting, setDeleting] = useState(false)
-  const [deleteError, setDeleteError] = useState('')
-  const request = useRef<AbortController | null>(null)
-  const load = useCallback(async () => {
-    request.current?.abort()
-    const controller = new AbortController()
-    request.current = controller
-    try {
-      const result = await api.listRealHoldings(controller.signal)
-      if (!controller.signal.aborted) {
-        setHoldings(result)
-        setLoadError(false)
-      }
-    } catch {
-      if (!controller.signal.aborted) setLoadError(true)
-    }
-  }, [])
+function GuardianLedger({ account, onNavigate }: { account: GuardianAccount; onNavigate?: RouteNavigate }) {
+  const [trades, setTrades] = useState<GuardianManualTrade[]>()
+  const [intents, setIntents] = useState<OrderIntent[]>()
+  const [failed, setFailed] = useState<string[]>([])
 
   useEffect(() => {
-    void load()
-    const timer = window.setInterval(load, 15000)
-    return () => {
-      window.clearInterval(timer)
-      request.current?.abort()
-    }
-  }, [load])
+    const controller = new AbortController()
+    void Promise.allSettled([
+      api.listGuardianManualTrades(account.id, controller.signal), api.listOrderIntents(account.id, controller.signal),
+    ]).then(([tradeResult, intentResult]) => {
+      if (controller.signal.aborted) return
+      const errors: string[] = []
+      if (tradeResult.status === 'fulfilled') setTrades(tradeResult.value)
+      else errors.push('交割单')
+      if (intentResult.status === 'fulfilled') setIntents(intentResult.value)
+      else errors.push('券商委托')
+      setFailed(errors)
+    })
+    return () => controller.abort()
+  }, [account.id])
 
-  const deleteHolding = async () => {
-    if (!deletion) return
-    setDeleteError('')
-    setDeleting(true)
-    try {
-      await api.deleteRealHolding(deletion.id)
-      setHoldings((rows) => rows?.filter((row) => row.id !== deletion.id) ?? null)
-      setDeletion(undefined)
-      showToast('持仓记录已删除', 'success')
-      await load()
-    } catch (error) {
-      setDeleteError(error instanceof Error ? error.message : '删除持仓失败')
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  const totals = (holdings ?? []).reduce((sum, row) => ({
-    cost: sum.cost + row.quantity * row.avg_cost,
-    value: sum.value + (row.market_value ?? 0),
-    pnl: sum.pnl + (row.unrealized_pnl ?? 0),
-    hits: sum.hits + Number(row.stop_loss_hit),
-    quoted: sum.quoted + Number(row.current_price != null),
-  }), { cost: 0, value: 0, pnl: 0, hits: 0, quoted: 0 })
-  const hasQuoteTotals = holdings?.length === 0 || totals.quoted > 0
-  const metrics = [
-    { label: '实盘总市值', value: fmtYuan(hasQuoteTotals ? totals.value : null) },
-    { label: '持仓总成本', value: fmtYuan(holdings ? totals.cost : null) },
-    { label: '浮动总盈亏', value: fmtYuan(hasQuoteTotals ? totals.pnl : null, true), color: pctClass(totals.pnl) },
-    { label: '触发止损预警数', value: hasQuoteTotals ? totals.hits.toLocaleString('zh-CN') : '—', color: totals.hits > 0 ? 'text-amber-800' : undefined },
-  ]
-
-  return <section className="space-y-4" aria-label="我的实盘持仓">
-    <div className="flex items-start gap-2.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm leading-relaxed text-slate-700">
-      <ShieldCheck size={17} strokeWidth={1.5} className="mt-0.5 shrink-0 text-[#1D4ED8]" aria-hidden="true" />
-      <p><strong className="text-blue-900">安全只读模式：</strong>仅跟踪您的真实持仓盈亏与止损预警，绝不接触券商密码，也不会对真实账户发起任何下单。</p>
-    </div>
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      {metrics.map(({ label, value, color }) => (
-        <div key={label} className={`p-4 ${deskCard}`}>
-          <div className="text-xs font-medium text-zinc-600">{label}</div>
-          <div className={`font-num mt-1.5 break-words text-base font-semibold ${color ?? 'text-zinc-900'}`}>{value}</div>
-        </div>
-      ))}
-    </div>
-    {loadError ? <p role="status" className="text-sm text-amber-800">持仓行情暂未刷新，系统将自动重试。</p>
-      : holdings && totals.quoted < holdings.length && <p className="text-xs text-zinc-600">市值、浮动盈亏和止损预警仅统计有报价的持仓（<span className="font-num">{totals.quoted} / {holdings.length}</span>）。</p>}
+  return <div className="space-y-4">
+    {failed.length > 0 && <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{failed.join('、')}暂时无法读取。</p>}
     <section className={deskCard}>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-4 py-3">
-        <h2 className="text-sm font-semibold">实盘持仓明细</h2>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className={primaryButton} onClick={() => setEditor('import')}><Plus size={16} strokeWidth={1.5} aria-hidden="true" /> 文本/截图智能导入</button>
-          <button type="button" className={secondaryButton} onClick={() => setEditor('manual')}><Plus size={16} strokeWidth={1.5} aria-hidden="true" /> 手动录入持仓</button>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3">
+        <div>
+          <h2 className="text-sm font-semibold">交割单成交</h2>
+          <p className="mt-1 text-xs text-zinc-600">来自已确认的交割单导入，保留成交编号与导入批次。</p>
         </div>
-      </div>
-      <div className="overflow-x-auto">
+        {onNavigate && <button type="button" className={secondaryButton} onClick={() => onNavigate({ tab: 'guardian-home', accountId: account.id })}>前往守护台导入</button>}
+      </header>
+      {trades?.length ? <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">
-          <thead className="bg-slate-100 text-zinc-600">
-            <tr>{['标的 / 代码', '券商', '股数', '成本价', '现价', '浮动盈亏', '止损 / 止盈位', '操作'].map((label) =>
-              <th scope="col" key={label} className="whitespace-nowrap px-3 py-3 font-medium first:pl-4">{label}</th>)}</tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-200">
-            {holdings?.map((row) => <tr key={row.id}>
-              <td className="whitespace-nowrap py-3 pl-4 pr-3"><div className="font-medium">{row.name}</div><div className="font-num mt-1 text-zinc-500">{row.symbol}</div></td>
-              <td className="px-3 py-3">{row.broker_name}</td>
-              <td className="font-num whitespace-nowrap px-3 py-3">{row.quantity.toLocaleString('zh-CN')}</td>
-              <td className="font-num whitespace-nowrap px-3 py-3">{fmtYuan(row.avg_cost)}</td>
-              <td className="font-num whitespace-nowrap px-3 py-3">
-                {fmtYuan(row.current_price)}
-                {row.current_change_pct != null && <div className={`mt-1 ${pctClass(row.current_change_pct)}`}>{fmtPct(row.current_change_pct)}</div>}
-              </td>
-              <td className={`font-num whitespace-nowrap px-3 py-3 ${pctClass(row.unrealized_pnl)}`}>
-                <div className="font-semibold">{fmtYuan(row.unrealized_pnl, true)}</div>
-                {row.unrealized_pnl_pct != null && <div className="mt-1">{fmtPct(row.unrealized_pnl_pct)}</div>}
-              </td>
-              <td className="whitespace-nowrap px-3 py-3">
-                <div className="font-num">{fmtYuan(row.stop_loss_price)} / {fmtYuan(row.take_profit_price)}</div>
-                {row.stop_loss_hit && <span className="mt-1 inline-flex rounded-md bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800">触及止损</span>}
-              </td>
-              <td className="px-3 py-3"><div className="flex items-center gap-1 whitespace-nowrap">
-                <button type="button" onClick={() => onOpenStock(row.symbol)} className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded px-1 text-[#1D4ED8] hover:bg-blue-50">
-                  投研 <ArrowUpRight size={13} strokeWidth={1.5} aria-hidden="true" />
-                </button>
-                <button type="button" onClick={() => setStopStock({ symbol: row.symbol, name: row.name, price: row.stop_loss_price ?? undefined })}
-                  className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded px-1 text-[#1D4ED8] hover:bg-blue-50">
-                  <BellPlus size={14} strokeWidth={1.5} aria-hidden="true" /> 设止损条件单
-                </button>
-                <button type="button" aria-label={`删除持仓 ${row.name}`} title="删除" onClick={() => {
-                  setDeleteError('')
-                  setDeletion(row)
-                }}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded text-zinc-600 hover:bg-red-50 hover:text-red-700">
-                  <Trash2 size={15} strokeWidth={1.5} aria-hidden="true" />
-                </button>
-              </div></td>
-            </tr>)}
-            {!holdings?.length && <tr><td colSpan={8} className="px-4 py-8 text-center text-sm text-zinc-500">
-              {loadError ? '暂时无法读取持仓' : holdings ? '暂无实盘持仓，可导入券商持仓或手动录入' : '正在读取实盘持仓…'}
-            </td></tr>}
-          </tbody>
+          <thead className="bg-slate-100 text-zinc-600"><tr>
+            {['成交日期', '证券', '方向', '数量', '成交价', '编号 / 批次'].map((label) => <th key={label} scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">{label}</th>)}
+          </tr></thead>
+          <tbody className="divide-y divide-zinc-200">{trades.map((trade) => <tr key={trade.id}>
+            <td className="font-num whitespace-nowrap px-3 py-2.5">{trade.trade_date}{trade.trade_time && ` ${trade.trade_time}`}</td>
+            <td className="px-3 py-2.5"><div className="whitespace-nowrap font-medium">{trade.name || trade.symbol}</div><span className="font-num text-zinc-600">{trade.symbol}</span></td>
+            <td className={`whitespace-nowrap px-3 py-2.5 ${trade.side === 'BUY' ? 'ashare-up' : 'ashare-down'}`}>{trade.side === 'BUY' ? '买入' : '卖出'}</td>
+            <td className="font-num px-3 py-2.5">{trade.quantity.toLocaleString('zh-CN')}</td>
+            <td className="font-num whitespace-nowrap px-3 py-2.5">{fmtYuan(Number(trade.price))}</td>
+            <td className="font-num max-w-44 break-words px-3 py-2.5">#{trade.id} · {trade.broker_trade_id}<div className="text-zinc-600">批次 #{trade.batch_id}</div></td>
+          </tr>)}</tbody>
         </table>
-      </div>
+      </div> : <p className="px-4 py-7 text-sm text-zinc-600">{failed.includes('交割单') ? '交割单暂不可用' : trades ? '当前账户暂无已入账成交' : '正在读取入账成交…'}</p>}
     </section>
-    {editor && <HoldingEntryDialog kind={editor} onClose={() => setEditor(undefined)} onSaved={() => {
-      setEditor(undefined)
-      void load()
-    }} />}
-    {stopStock && <MonitorRuleDialog initialStock={stopStock} stopLoss onClose={() => setStopStock(undefined)} onCreated={() => {
-      setStopStock(undefined)
-      onMonitorChanged()
-    }} />}
-    {deletion && <WorkbenchDialog title="删除持仓记录" busy={deleting} error={deleteError} onClose={() => setDeletion(undefined)}>
-      <p className="text-sm text-zinc-700">删除「{deletion.broker_name}」下「{deletion.name}」的本地持仓记录？</p>
-      <div className="mt-4 flex justify-end gap-2">
-        <button type="button" className={secondaryButton} disabled={deleting} onClick={() => setDeletion(undefined)}>取消</button>
-        <button type="button" className={primaryButton} disabled={deleting} onClick={() => void deleteHolding()}>{deleting ? '删除中…' : '确认删除'}</button>
+    <section className={deskCard}>
+      <header className="border-b border-zinc-200 px-4 py-3">
+        <h2 className="text-sm font-semibold">{account.mode === 'QMT_SIM' ? 'miniQMT 仿真委托' : 'miniQMT 委托与成交状态'}</h2>
+        <p className="mt-1 text-xs text-zinc-600">实际成交价与数量以券商交割单为准。</p>
+      </header>
+      {intents?.length ? <ul className="divide-y divide-zinc-200">{intents.map((intent) => <li key={intent.id} className="flex flex-wrap items-start justify-between gap-2 px-4 py-3 text-xs">
+        <div>
+          <p><strong className="text-sm">{intent.name || intent.symbol}</strong> <span className="font-num text-zinc-600">{intent.symbol} · #{intent.id}</span></p>
+          <p className="font-num mt-1 text-zinc-600">{intent.side === 'BUY' ? '买入' : '卖出'}委托 · {intent.quantity.toLocaleString('zh-CN')} 股 · {fmtYuan(Number(intent.price))}
+            {intent.condition_id != null && ` · 条件单 #${intent.condition_id}`}</p>
+        </div>
+        <div className="text-right">
+          <p className={intent.status === 'UNKNOWN' ? 'font-semibold text-amber-800' : 'font-medium text-zinc-700'}>{executionIntentLabels[intent.status]}</p>
+          <p className="font-num mt-1 text-zinc-600">{fmtChinaTime(intent.updated_at)}{intent.broker_order_id && ` · 券商编号 ${intent.broker_order_id}`}</p>
+        </div>
+      </li>)}</ul> : <p className="px-4 py-7 text-sm text-zinc-600">{failed.includes('券商委托') ? '券商委托暂不可用' : intents ? '当前账户暂无券商委托' : '正在读取券商委托…'}</p>}
+    </section>
+    <section className={`flex flex-wrap items-center justify-between gap-2 px-4 py-3 ${deskCard}`}>
+      <div>
+        <h2 className="text-sm font-semibold">手工持仓账</h2>
+        <p className="mt-1 text-xs text-zinc-600">持仓变更记录账户快照，交割单记录实际成交。</p>
       </div>
-    </WorkbenchDialog>}
-  </section>
-}
-
-function readHoldingImage(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(new Error('无法读取所选截图'))
-    reader.readAsDataURL(file)
-  })
-}
-
-function HoldingEntryDialog({ kind, onClose, onSaved }: { kind: 'manual' | 'import'; onClose: () => void; onSaved: () => void }) {
-  const { showToast } = useToast()
-  const [importMode, setImportMode] = useState<'text' | 'image'>('text')
-  const [file, setFile] = useState<File>()
-  const [busy, setBusy] = useState(false)
-  const [problem, setProblem] = useState('')
-  const importing = kind === 'import'
-
-  const save = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const data = new FormData(event.currentTarget)
-    const broker_name = String(data.get('broker') ?? '').trim()
-    if (!broker_name) {
-      setProblem('请输入券商名称')
-      return
-    }
-    setProblem('')
-    setBusy(true)
-    try {
-      if (!importing) {
-        const stopLoss = data.get('stopLoss')
-        const takeProfit = data.get('takeProfit')
-        await api.createRealHolding({
-          symbol: String(data.get('symbol')).trim(), broker_name,
-          quantity: Number(data.get('quantity')), avg_cost: Number(data.get('cost')),
-          stop_loss_price: stopLoss ? Number(stopLoss) : null,
-          take_profit_price: takeProfit ? Number(takeProfit) : null,
-        })
-        showToast('持仓已录入', 'success')
-      } else {
-        const payload = { broker_name, auto_save: true }
-        let result
-        if (importMode === 'text') {
-          const text = String(data.get('text') ?? '').trim()
-          if (!text) throw new Error('请粘贴券商持仓文本或 CSV')
-          result = await api.importHoldingsText({ ...payload, text })
-        } else {
-          if (!file) throw new Error('请选择一张持仓截图')
-          if (!/^image\/(?:png|jpeg|webp|gif)$/i.test(file.type)) throw new Error('请选择 PNG、JPEG、WebP 或 GIF 截图')
-          if (file.size > 7_499_970) throw new Error('请选择小于 7.5 MB 的截图')
-          const image_base64 = await readHoldingImage(file)
-          result = await api.importHoldingsImage({ ...payload, image_base64 })
-        }
-        if (result.saved_count === 0) {
-          setProblem('未识别到有效持仓，请检查代码、股数和成本价')
-          return
-        }
-        showToast(`已导入 ${result.saved_count} 条持仓`, 'success')
-      }
-      onSaved()
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : '保存持仓失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return <WorkbenchDialog title={importing ? '文本/截图智能导入' : '手动录入持仓'} busy={busy} error={problem} onClose={onClose}>
-    {importing && <div role="group" aria-label="导入方式" className="mb-3 flex gap-1 border-b border-zinc-200">
-      <button type="button" disabled={busy} aria-pressed={importMode === 'text'} onClick={() => setImportMode('text')} className={tabClass(importMode === 'text')}>粘贴文本 / CSV</button>
-      <button type="button" disabled={busy} aria-pressed={importMode === 'image'} onClick={() => setImportMode('image')} className={tabClass(importMode === 'image')}>上传持仓截图</button>
-    </div>}
-    <form onSubmit={save} className="space-y-4">
-      <fieldset disabled={busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <label className="text-sm font-medium">券商
-          <input name="broker" required maxLength={64} defaultValue="主券商" className={fieldClass} />
-        </label>
-        {!importing && <>
-          <label className="text-sm font-medium">A 股代码
-            <input name="symbol" required inputMode="numeric" pattern="[0-9]{6}" maxLength={6} placeholder="600519" className={`font-num ${fieldClass}`} />
-          </label>
-          <label className="text-sm font-medium">持仓股数
-            <input name="quantity" required type="number" min="1" max="2147483647" step="1" className={`font-num ${fieldClass}`} />
-          </label>
-          <label className="text-sm font-medium">每股成本价（元）
-            <input name="cost" required type="number" min="0.000001" step="any" className={`font-num ${fieldClass}`} />
-          </label>
-          <label className="text-sm font-medium">止损价（可选）
-            <input name="stopLoss" type="number" min="0.000001" step="any" className={`font-num ${fieldClass}`} />
-          </label>
-          <label className="text-sm font-medium">止盈价（可选）
-            <input name="takeProfit" type="number" min="0.000001" step="any" className={`font-num ${fieldClass}`} />
-          </label>
-        </>}
-        {importing && <>
-          <p className="text-xs leading-relaxed text-zinc-600 sm:col-span-2">同一券商下的同一股票会更新股数与成本价。请核对导入后的持仓明细。</p>
-          {importMode === 'text' ? <label className="text-sm font-medium sm:col-span-2">券商持仓文本 / CSV
-            <textarea name="text" required rows={6} maxLength={100000} placeholder={'证券代码,证券名称,持仓数量,成本价\n600519,贵州茅台,100,1500.00'}
-              className={`font-num ${fieldClass}`} />
-          </label> : <label className="text-sm font-medium sm:col-span-2">券商持仓截图
-            <input type="file" accept=".png,.jpg,.jpeg,.webp,.gif"
-              onChange={(event) => setFile(event.target.files?.[0])} className={`${fieldClass} file:mr-2 file:cursor-pointer file:rounded-md file:border-0 file:bg-blue-50 file:px-2 file:py-1 file:text-[#1D4ED8]`} />
-            <span className="mt-1 block text-xs font-normal text-zinc-600">{file ? file.name : '支持 PNG、JPEG、WebP 或 GIF。图片识别需要已配置的视觉模型。'}</span>
-          </label>}
-        </>}
-      </fieldset>
-      <div className="flex justify-end gap-2">
-        <button type="button" className={secondaryButton} disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className={primaryButton} disabled={busy}>
-          {importing && <Upload size={15} strokeWidth={1.5} aria-hidden="true" />}
-          {busy ? '处理中…' : importing ? '识别并导入' : '保存持仓'}
-        </button>
-      </div>
-    </form>
-  </WorkbenchDialog>
+      {onNavigate && <button type="button" className={secondaryButton} onClick={() => onNavigate({ tab: 'guardian-home', accountId: account.id })}>查看持仓守护台</button>}
+    </section>
+  </div>
 }
 
 const journalLabels: Record<JournalCategory, string> = {
   DISCIPLINE: '纪律规则', MISTAKE: '错误复盘', WIN_PATTERN: '有效模式', PREFERENCE: '交易偏好',
 }
 
-function JournalDesk() {
+function JournalDesk({ accountId, canReview }: { accountId?: number; canReview: boolean }) {
   const { showToast } = useToast()
   const [memories, setMemories] = useState<JournalMemory[] | null>(null)
   const [loadError, setLoadError] = useState(false)
   const [busy, setBusy] = useState<'saving' | 'reviewing' | 'deleting'>()
   const [deletion, setDeletion] = useState<JournalMemory>()
   const [deleteError, setDeleteError] = useState('')
+  const [reviewDraft, setReviewDraft] = useState<{ review: string; model_used: string }>()
 
   useEffect(() => {
     const controller = new AbortController()
-    api.listJournal(controller.signal).then((items) => {
+    api.listJournal(controller.signal, { account_id: accountId }).then((items) => {
       if (!controller.signal.aborted) setMemories(items)
     }).catch((error) => {
       if (!controller.signal.aborted) {
@@ -758,7 +597,7 @@ function JournalDesk() {
       }
     })
     return () => controller.abort()
-  }, [showToast])
+  }, [accountId, showToast])
 
   const mutate = async (operation: typeof busy, change: () => Promise<void>) => {
     setDeleteError('')
@@ -785,7 +624,7 @@ function JournalDesk() {
       return
     }
     void mutate('saving', async () => {
-      const memory = await api.createJournalMemory({ category: data.get('category') as JournalCategory, title, content })
+      const memory = await api.createJournalMemory({ category: data.get('category') as JournalCategory, title, content, account_id: accountId })
       setMemories((rows) => [memory, ...(rows ?? [])])
       form.reset()
       showToast('交易记忆已保存', 'success')
@@ -793,23 +632,39 @@ function JournalDesk() {
   }
 
   const review = () => mutate('reviewing', async () => {
-    const result = await api.reviewJournal()
-    if (!result.memory) throw new Error('纪律复盘已生成，记忆保存失败')
-    const memory = result.memory
-    setMemories((rows) => [memory, ...(rows ?? [])])
-    showToast(result.model_used === 'rule-engine' ? '规则复盘已保存至交易记忆' : 'AI 纪律复盘已保存至交易记忆', 'success')
+    const intents = accountId === undefined ? [] : await api.listOrderIntents(accountId).catch(() => [])
+    const references = intents.filter((item) => item.broker_order_id || item.condition_id != null).slice(0, 12)
+    const evidence = references.map((item) => [
+      `委托 #${item.id}`, item.symbol, executionIntentLabels[item.status],
+      item.condition_id == null ? '' : `条件单 #${item.condition_id}`,
+    ].filter(Boolean).join(' · '))
+    const result = await api.reviewJournal({ account_id: accountId, auto_save: false, text: evidence.join('\n') })
+    setReviewDraft(result)
   })
+
+  const saveReview = () => {
+    if (!reviewDraft) return
+    void mutate('saving', async () => {
+      const memory = await api.createJournalMemory({
+        category: 'DISCIPLINE', title: '交易纪律复盘', content: reviewDraft.review, account_id: accountId, source: 'AI_REVIEW',
+      })
+      setReviewDraft(undefined)
+      setMemories((rows) => [memory, ...(rows ?? [])])
+      showToast('纪律复盘已保存至交易记忆', 'success')
+    })
+  }
 
   return <section className="space-y-4" aria-label="交易纪律复盘与 AI 记忆">
     <div className={`p-4 ${deskCard}`}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 pb-3">
         <div>
           <h2 className="text-sm font-semibold">交易纪律复盘与 AI 记忆</h2>
-          <p className="mt-1 text-xs text-zinc-600">最新 <span className="font-num">5</span> 条记忆会自动提供给 AI 投研团队的基金经理与风控官。</p>
+          <p className="mt-1 text-xs text-zinc-600">{accountId ? '根据当前守护账户的成交与交易记忆复盘。'
+            : canReview ? '根据历史模拟成交与交易记忆复盘。' : '历史交易记忆 · 选择守护账户后可生成成交复盘。'}</p>
         </div>
-        <button type="button" className={primaryButton} disabled={Boolean(busy) || (!memories && !loadError)} onClick={() => void review()}>
-          <Sparkles size={16} strokeWidth={1.5} aria-hidden="true" /> {busy === 'reviewing' ? '正在生成纪律复盘…' : '一键生成 AI 纪律复盘'}
-        </button>
+        {canReview && <button type="button" className={primaryButton} disabled={Boolean(busy) || (!memories && !loadError)} onClick={() => void review()}>
+          <Sparkles size={16} strokeWidth={1.5} aria-hidden="true" /> {busy === 'reviewing' ? '正在生成纪律复盘…' : '生成纪律复盘草稿'}
+        </button>}
       </div>
       <form onSubmit={save} className="mt-4 space-y-3">
         <fieldset disabled={Boolean(busy) || (!memories && !loadError)} className="grid gap-3 sm:grid-cols-[12rem_1fr]">
@@ -828,6 +683,17 @@ function JournalDesk() {
         </button></div>
       </form>
     </div>
+    {reviewDraft && <article className={`space-y-3 p-4 ${deskCard}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">{reviewDraft.model_used === 'rule-engine' ? '规则复盘草稿' : 'AI 纪律复盘草稿'}</h3>
+        <span className="text-xs text-zinc-600">待确认</span>
+      </div>
+      <div className="max-w-[68ch] break-words"><MarkdownView text={reviewDraft.review} /></div>
+      <div className="flex flex-wrap justify-end gap-2">
+        <button type="button" className={secondaryButton} disabled={!!busy} onClick={() => setReviewDraft(undefined)}>丢弃草稿</button>
+        <button type="button" className={primaryButton} disabled={!!busy} onClick={saveReview}>{busy === 'saving' ? '保存中…' : '确认保存至交易记忆'}</button>
+      </div>
+    </article>}
     {memories?.map((memory) => <article key={memory.id} className={`space-y-3 p-4 ${deskCard}`}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
@@ -860,7 +726,7 @@ function JournalDesk() {
       <div className="mt-4 flex justify-end gap-2">
         <button type="button" className={secondaryButton} disabled={busy === 'deleting'} onClick={() => setDeletion(undefined)}>取消</button>
         <button type="button" className={primaryButton} disabled={busy === 'deleting'} onClick={() => void mutate('deleting', async () => {
-          await api.deleteJournalMemory(deletion.id)
+          await api.deleteJournalMemory(deletion.id, accountId)
           setMemories((rows) => rows?.filter((row) => row.id !== deletion.id) ?? [])
           setDeletion(undefined)
           showToast('交易记忆已删除', 'success')

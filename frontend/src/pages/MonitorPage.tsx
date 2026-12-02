@@ -1,38 +1,15 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Activity, Bell, CircleCheck, Plus, Radar, RefreshCw, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Activity, Bell, CircleCheck, Plus, Radar, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react'
 import {
   api, fmtChinaTime, fmtPct, fmtYuan, pctClass,
-  type DeployedStrategy, type ExecutionMode, type MonitorAlert, type MonitorRule,
-  type MonitorRuleInput, type MonitorRuleType, type MonitorStatus,
+  type ArmedCondition, type DeployedStrategy, type ExecutionMode, type ExecutionStatus, type GuardianAccount, type MonitorAlert, type MonitorRule, type MonitorStatus, type OrderIntent,
 } from '../api/client'
-import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
+import { MonitorRuleDialog } from '../components/MonitorRuleDialog'
 import { useToast } from '../components/Toast'
-
-export const primaryButton = 'inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1E40AF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50'
-export const secondaryButton = 'inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-slate-50 hover:text-[#1D4ED8] focus-visible:outline-2 focus-visible:outline-[#1D4ED8] disabled:cursor-default disabled:opacity-50'
-const fieldBase = 'mt-1.5 block w-full rounded-lg border border-zinc-200 bg-white pl-3 text-sm font-normal text-zinc-900 outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-blue-600/20'
-export const fieldClass = `${fieldBase} py-2 pr-3`
-export const selectClass = `${fieldBase} h-9 min-w-0 max-w-full text-ellipsis whitespace-nowrap py-1.5 pr-7`
-export const tabClass = (active: boolean) => `min-h-10 cursor-pointer rounded-t-lg border-b-2 px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${active ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]' : 'border-transparent text-zinc-600 hover:bg-slate-50'}`
-const panel = 'min-w-0 rounded-xl border border-zinc-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
-
-export const executionLabels: Record<ExecutionMode, string> = {
-  NOTIFY_ONLY: '仅推送提醒',
-  PAPER_AUTO: '模拟全自动',
-}
-
-export const monitorStatusLabels: Record<MonitorRule['status'], string> = {
-  ACTIVE: '监控中', PAUSED: '已暂停', TRIGGERED: '已触发',
-}
-
-const conditionLabels: Record<MonitorRuleType, string> = {
-  PRICE_BELOW: '跌破目标价', PRICE_ABOVE: '涨破目标价',
-  CHANGE_PCT_BELOW: '当日跌幅达到', CHANGE_PCT_ABOVE: '当日涨幅达到',
-}
-
-const actionLabels: Record<MonitorRuleInput['action_side'], string> = {
-  BUY: '买入', SELL: '卖出', ALERT: '仅提醒',
-}
+import { WorkbenchDialog } from '../components/WorkbenchDialog'
+import { panelClass as panel, primaryButton, secondaryButton, tabClass } from '../components/workbenchStyles'
+import { armedKindLabels, armedPauseLabels, armedStatusLabels, executionIntentLabels, executionLabels, formatAlertMessage, monitorCondition, monitorStatusLabels } from '../monitorFormat'
+import type { MonitorTab, RouteNavigate } from '../navigation'
 
 const severityStyle: Record<MonitorAlert['severity'], { label: string; color: string }> = {
   SUCCESS: { label: '触价成交', color: 'bg-blue-50 text-[#1D4ED8]' },
@@ -41,178 +18,13 @@ const severityStyle: Record<MonitorAlert['severity'], { label: string; color: st
   INFO: { label: '触价提醒', color: 'bg-slate-100 text-zinc-700' },
 }
 
-export function formatMonitorRuleText(text: string): string {
-  return text.replace(/\b(?:PRICE_BELOW|PRICE_ABOVE|CHANGE_PCT_BELOW|CHANGE_PCT_ABOVE)\b/g,
-    (ruleType) => conditionLabels[ruleType as MonitorRuleType])
-}
-
-function formatAlertMessage(message: string): string {
-  return formatMonitorRuleText(message).replace(/已模拟成交 (BUY|SELL)\b/g,
-    (_, side: 'BUY' | 'SELL') => `已模拟成交${actionLabels[side]}`)
-}
-
-export function monitorCondition(rule: Pick<MonitorRuleInput, 'rule_type' | 'threshold' | 'action_side' | 'quantity'>) {
-  const { rule_type, threshold, action_side, quantity } = rule
-  const condition = rule_type === 'PRICE_BELOW' ? '跌破' : rule_type === 'PRICE_ABOVE' ? '涨破' : conditionLabels[rule_type]
-  const target = rule_type.startsWith('PRICE_') ? fmtYuan(threshold) : fmtPct(threshold)
-  return `${condition} ${target} · ${actionLabels[action_side]}${action_side === 'ALERT' ? '' : ` ${quantity} 股`}`
-}
-
-export function WorkbenchDialog({ title, busy = false, error, onClose, children }: {
-  title: string
-  busy?: boolean
-  error?: string
-  onClose: () => void
-  children: ReactNode
-}) {
-  const ref = useRef<HTMLDialogElement>(null)
-  const titleId = useId()
-  useEffect(() => {
-    const dialog = ref.current
-    dialog?.showModal()
-    return () => { dialog?.close() }
-  }, [])
-
-  return (
-    <dialog
-      ref={ref}
-      aria-labelledby={titleId}
-      aria-busy={busy}
-      onCancel={(event) => {
-        event.preventDefault()
-        if (!busy) onClose()
-      }}
-      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-xl border border-zinc-200 bg-white text-zinc-900 shadow-xl backdrop:bg-slate-900/35"
-    >
-      <div className="flex items-center justify-between gap-3 border-b border-zinc-200 px-5 py-3">
-        <h2 id={titleId} className="text-base font-semibold tracking-tight">{title}</h2>
-        <button type="button" aria-label="关闭" onClick={onClose} disabled={busy} className="inline-flex size-9 cursor-pointer items-center justify-center rounded-lg text-zinc-600 hover:bg-slate-100 disabled:opacity-50">
-          <X size={18} strokeWidth={1.5} aria-hidden="true" />
-        </button>
-      </div>
-      <div className="p-5">
-        {error && <p role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-        {children}
-      </div>
-    </dialog>
-  )
-}
-
-export function MonitorRuleDialog({ initialStock, stopLoss, onClose, onCreated }: {
-  initialStock?: SelectedStock
-  stopLoss?: boolean
-  onClose: () => void
-  onCreated: (rule: MonitorRule) => void
-}) {
-  const { showToast } = useToast()
-  const [stock, setStock] = useState(initialStock)
-  const [ruleType, setRuleType] = useState<MonitorRuleType>('PRICE_BELOW')
-  const [threshold, setThreshold] = useState(initialStock?.price && initialStock.price > 0 ? initialStock.price.toFixed(2) : '')
-  const [actionSide, setActionSide] = useState<MonitorRuleInput['action_side']>('ALERT')
-  const [quantity, setQuantity] = useState('100')
-  const [mode, setMode] = useState<ExecutionMode>('NOTIFY_ONLY')
-  const [note, setNote] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [problem, setProblem] = useState('')
-  const priceRule = ruleType.startsWith('PRICE_')
-  const alertOnly = actionSide === 'ALERT'
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!stock) {
-      setProblem('请先选定股票')
-      return
-    }
-    const size = Number(quantity)
-    if (!alertOnly && (size < 100 || size % 100 !== 0)) {
-      setProblem('买卖数量必须为 100 股的整数倍')
-      return
-    }
-    setProblem('')
-    setBusy(true)
-    try {
-      const rule = await api.createMonitorRule({
-        symbol: stock.symbol, rule_type: ruleType, threshold: Number(threshold), action_side: actionSide,
-        quantity: alertOnly ? 0 : size, execution_mode: alertOnly ? 'NOTIFY_ONLY' : mode, note: note.trim(),
-      })
-      showToast(stopLoss ? '止损提醒已创建' : '条件单已创建', 'success')
-      onCreated(rule)
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : '创建条件单失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <WorkbenchDialog title={stopLoss ? '设置止损条件单' : '新建条件单'} busy={busy} error={problem} onClose={onClose}>
-      <form onSubmit={submit} className="space-y-4">
-        <fieldset disabled={busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
-          <div role="group" aria-label="标的" className="text-sm font-medium sm:col-span-2">
-            标的
-            {stock ? <div className="mt-1.5 flex min-h-10 flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-slate-50 px-3 py-1.5">
-              <span>{stock.name} <span className="font-num text-zinc-500">{stock.symbol}</span></span>
-              {!stopLoss && <button type="button" className="cursor-pointer rounded text-xs text-[#1D4ED8] hover:underline"
-                onClick={() => {
-                  setStock(undefined)
-                  if (priceRule) setThreshold('')
-                }}>更换标的</button>}
-            </div> : <StockSearchSelect className="mt-1.5" clearOnSelect={false} showSubmitButton onSelect={(item) => {
-              setStock(item)
-              setProblem('')
-              if (priceRule) setThreshold(item.price && item.price > 0 ? item.price.toFixed(2) : '')
-            }} />}
-          </div>
-          <label className="text-sm font-medium">触发条件
-            <select className={selectClass} value={ruleType} disabled={stopLoss} onChange={(event) => {
-              const value = event.target.value as MonitorRuleType
-              if (value.startsWith('PRICE_') !== priceRule) setThreshold('')
-              setRuleType(value)
-            }}>
-              {Object.entries(conditionLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          <label className="text-sm font-medium">{priceRule ? '目标价（元）' : '涨跌幅阈值（%）'}
-            <input required type="number" step="any" min={priceRule ? 0.01 : ruleType === 'CHANGE_PCT_ABOVE' ? 0 : undefined}
-              max={ruleType === 'CHANGE_PCT_BELOW' ? 0 : undefined}
-              placeholder={priceRule ? '42.00' : ruleType === 'CHANGE_PCT_BELOW' ? '-3.00' : '3.00'}
-              value={threshold} onChange={(event) => setThreshold(event.target.value)} className={`font-num ${fieldClass}`} />
-          </label>
-          <label className="text-sm font-medium">触发动作
-            <select className={selectClass} value={actionSide} disabled={stopLoss} onChange={(event) => setActionSide(event.target.value as MonitorRuleInput['action_side'])}>
-              {Object.entries(actionLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          {!alertOnly && <label className="text-sm font-medium">委托数量（100 股整数倍）
-            <input required type="number" min="100" max="2147483600" step="100" value={quantity}
-              onChange={(event) => setQuantity(event.target.value)} className={`font-num ${fieldClass}`} />
-          </label>}
-          <label className="text-sm font-medium sm:col-span-2">执行模式
-            <select className={selectClass} value={alertOnly ? 'NOTIFY_ONLY' : mode} disabled={alertOnly}
-              onChange={(event) => setMode(event.target.value as ExecutionMode)}>
-              <option value="NOTIFY_ONLY">{alertOnly ? '仅推送提醒' : '推送提醒 + 待确认提案'}</option>
-              <option value="PAPER_AUTO">模拟盘通过风控后自动执行</option>
-            </select>
-          </label>
-          <label className="text-sm font-medium sm:col-span-2">备注（可选）
-            <textarea rows={2} className={fieldClass} value={note} onChange={(event) => setNote(event.target.value)} />
-          </label>
-        </fieldset>
-        <div className="flex justify-end gap-2">
-          <button type="button" className={secondaryButton} disabled={busy} onClick={onClose}>取消</button>
-          <button className={primaryButton} disabled={busy}>{busy ? '保存中…' : '创建条件单'}</button>
-        </div>
-      </form>
-    </WorkbenchDialog>
-  )
-}
-
-type MonitorTab = 'rules' | 'strategies'
-
-export function MonitorPage({ initialTab, status, automationEnabled, onChanged }: {
+export function MonitorPage({ initialTab, status, automationEnabled, accountId, monitorHost, onNavigate, onChanged }: {
   initialTab: MonitorTab
   status: MonitorStatus | null
   automationEnabled: boolean | undefined
+  accountId?: number
+  monitorHost?: { heartbeat: string | null; status: string }
+  onNavigate?: RouteNavigate
   onChanged: () => void
 }) {
   const { showToast } = useToast()
@@ -223,8 +35,8 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
   const [refreshing, setRefreshing] = useState(true)
   const [failed, setFailed] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
-  const [newRule, setNewRule] = useState(false)
-  const [deletion, setDeletion] = useState<{ kind: MonitorTab; id: number; name: string } | null>(null)
+  const [ruleEditor, setRuleEditor] = useState<MonitorRule | 'new'>()
+  const [deletion, setDeletion] = useState<{ kind: 'rules' | 'strategies'; id: number; name: string } | null>(null)
   const [mutationError, setMutationError] = useState('')
   const requestId = useRef(0)
   const refresh = useCallback(async () => {
@@ -288,21 +100,27 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <h1 className="text-xl font-semibold tracking-tight">盘中盯盘与条件单</h1>
+        <h1 className="text-xl font-semibold tracking-tight">盘中哨兵与条件单</h1>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={scan} disabled={busy} className={secondaryButton}>
             <RefreshCw size={15} strokeWidth={1.5} aria-hidden="true" /> 立即巡检一次
           </button>
-          <button type="button" className={primaryButton} onClick={() => setNewRule(true)} disabled={busy}>
+          {tab !== 'armed' && <button type="button" className={primaryButton} onClick={() => setRuleEditor('new')} disabled={busy}>
             <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> 新建条件单
-          </button>
+          </button>}
+          {onNavigate && <button type="button" className={secondaryButton} onClick={() => onNavigate({ tab: 'settings', accountId })}>
+            <ShieldAlert size={15} strokeWidth={1.5} aria-hidden="true" /> 实盘授权与熔断
+          </button>}
         </div>
       </header>
       <div className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm ${panel}`}>
         <span className={`inline-flex items-center gap-2 rounded-full px-2.5 py-1 text-xs font-medium ${live ? 'bg-blue-50 text-[#1D4ED8]' : 'bg-slate-100 text-zinc-600'}`}>
-          <span className={`size-1.5 rounded-full ${live ? 'bg-[#1D4ED8] motion-safe:animate-pulse' : 'bg-zinc-400'}`} aria-hidden="true" /> {liveText}
+          <span className={`size-1.5 rounded-full ${live ? 'bg-[#1D4ED8] motion-safe:animate-pulse' : 'bg-zinc-400'}`} aria-hidden="true" /> <span className="font-num">{liveText}</span>
         </span>
         {status && <span className="text-xs text-zinc-600"><span className="font-num font-semibold">{status.active_rules_count}</span> 条条件单监控中</span>}
+        <span className="text-xs text-zinc-600">宿主心跳 {monitorHost?.status === 'OK' ? '正常' : monitorHost?.status === 'STALE' ? '陈旧 · 可能存在覆盖缺口' : '未确认'}
+          {monitorHost?.heartbeat && <time dateTime={monitorHost.heartbeat} className="font-num ml-2">{fmtChinaTime(monitorHost.heartbeat)}</time>}
+        </span>
       </div>
       {failed.length > 0 && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{failed.join('、')}暂未刷新，将自动重试。</p>}
       <div className="grid items-start gap-4 lg:grid-cols-12">
@@ -310,13 +128,15 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-3 pt-2">
             <div role="group" aria-label="盯盘类型" className="flex flex-wrap gap-1">
               <button type="button" aria-pressed={tab === 'rules'} className={tabClass(tab === 'rules')} onClick={() => setTab('rules')}>价格与涨跌条件单</button>
+              <button type="button" aria-pressed={tab === 'armed'} className={tabClass(tab === 'armed')} onClick={() => setTab('armed')}>实盘确定性条件单</button>
               <button type="button" aria-pressed={tab === 'strategies'} className={tabClass(tab === 'strategies')} onClick={() => setTab('strategies')}>已部署自动策略</button>
             </div>
             {tab === 'strategies' && <button type="button" className={`mb-1.5 ${secondaryButton}`} disabled={busy} onClick={scanStrategies}>
               <Radar size={15} strokeWidth={1.5} aria-hidden="true" /> 立即扫描策略信号
             </button>}
           </div>
-          {refreshing ? <p className="px-4 py-8 text-sm text-zinc-500">正在读取盯盘数据…</p> : tab === 'rules' ? (
+          {tab === 'armed' ? <ArmedProtection key={accountId} initialAccountId={accountId} interval={status?.interval_seconds ?? 15} onChanged={onChanged} />
+            : refreshing ? <p className="px-4 py-8 text-sm text-zinc-500">正在读取盯盘数据…</p> : tab === 'rules' ? (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-100 text-zinc-600"><tr>
@@ -333,6 +153,7 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
                     <td className="px-2.5 py-3"><ModeBadge mode={rule.execution_mode} /></td>
                     <td className="px-2.5 py-3"><StatusBadge status={rule.status} /></td>
                     <td className="px-2.5 py-3"><RowActions name={rule.name || rule.symbol} status={rule.status} busy={busy}
+                      onEdit={() => setRuleEditor(rule)}
                       onToggle={() => void mutate(async () => { await api.setMonitorRuleStatus(rule.id, rule.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE') })}
                       onDelete={() => {
                         setMutationError('')
@@ -376,7 +197,7 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
                         }} />
                     </td>
                   </tr>)}
-                  {strategies.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm text-zinc-500">{failed.includes('已部署策略') ? '已部署策略暂不可用' : '暂无自动策略，可在策略实验室部署回测结果'}</td></tr>}
+                  {strategies.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm text-zinc-500">{failed.includes('已部署策略') ? '已部署策略暂不可用' : '暂无已部署自动策略'}</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -409,7 +230,7 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
                     <span className="font-num text-zinc-500">{alert.symbol}</span>
                     {!alert.is_read && <span className="text-[#1D4ED8]">未读</span>}
                   </div>
-                  <p className="mt-1 break-words text-xs leading-relaxed text-zinc-700">{formatAlertMessage(alert.message)}</p>
+                  <p className="font-num mt-1 break-words text-xs leading-relaxed text-zinc-700">{formatAlertMessage(alert.message)}</p>
                   <div className="font-num mt-1 flex flex-wrap gap-x-2 text-xs text-zinc-500">
                     <time dateTime={alert.created_at}>{fmtChinaTime(alert.created_at)}</time>
                     {alert.trigger_price > 0 && <span>{fmtYuan(alert.trigger_price)} <span className={pctClass(alert.change_pct)}>{fmtPct(alert.change_pct)}</span></span>}
@@ -420,8 +241,8 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
           )}
         </section>
       </div>
-      {newRule && <MonitorRuleDialog onClose={() => setNewRule(false)} onCreated={() => {
-        setNewRule(false)
+      {ruleEditor && <MonitorRuleDialog initialRule={ruleEditor === 'new' ? undefined : ruleEditor} onClose={() => setRuleEditor(undefined)} onCreated={() => {
+        setRuleEditor(undefined)
         setTab('rules')
         onChanged()
         void refresh()
@@ -441,6 +262,177 @@ export function MonitorPage({ initialTab, status, automationEnabled, onChanged }
   )
 }
 
+function ArmedProtection({ initialAccountId, interval, onChanged }: { initialAccountId?: number; interval: number; onChanged: () => void }) {
+  const { showToast } = useToast()
+  const [accounts, setAccounts] = useState<GuardianAccount[]>([])
+  const [accountId, setAccountId] = useState(initialAccountId)
+  const [conditions, setConditions] = useState<ArmedCondition[]>()
+  const [intents, setIntents] = useState<OrderIntent[]>([])
+  const [execution, setExecution] = useState<ExecutionStatus>()
+  const [unfinished, setUnfinished] = useState<string[]>([])
+  const [editor, setEditor] = useState<ArmedCondition | 'new'>()
+  const [confirm, setConfirm] = useState<{ rule: ArmedCondition; operation: 'revoke' | 'resume' }>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const requestId = useRef(0)
+  const scopedConditions = conditions?.filter((condition) => !accountId || condition.account_id === accountId)
+
+  const refresh = useCallback(async () => {
+    const id = ++requestId.current
+    const [conditionResult, intentResult, executionResult] = await Promise.allSettled([
+      api.listArmedConditions(accountId), api.listOrderIntents(accountId), api.getExecutionStatus(),
+    ])
+    if (id !== requestId.current) return
+    const failures: string[] = []
+    if (conditionResult.status === 'fulfilled') setConditions(conditionResult.value)
+    else failures.push('实盘条件单')
+    if (intentResult.status === 'fulfilled') setIntents(intentResult.value)
+    else failures.push('委托状态')
+    if (executionResult.status === 'fulfilled') setExecution(executionResult.value)
+    else failures.push('熔断状态')
+    setUnfinished(failures)
+  }, [accountId])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void api.getGuardianAccounts(controller.signal).then((rows) => {
+      if (!controller.signal.aborted) setAccounts(rows.filter((row) => row.mode !== 'PAPER'))
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), interval * 1000)
+    return () => {
+      window.clearInterval(timer)
+      requestId.current++
+    }
+  }, [interval, refresh])
+
+  const mutate = async (action: () => Promise<unknown>, success: string) => {
+    if (busy) return
+    setError('')
+    setBusy(true)
+    try {
+      await action()
+      setConfirm(undefined)
+      showToast(success, 'success')
+      onChanged()
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '执行操作失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const globalHalt = execution?.halts.some((halt) => halt.account_id === null && halt.is_halted)
+  const unknownIntents = intents.filter(intent => intent.status === 'UNKNOWN')
+
+  return <div className="min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-slate-50 px-4 py-3">
+      <div className="space-y-1">
+        <p className="text-sm font-semibold">硬止损与移动止盈</p>
+        <p className="text-xs text-zinc-600">手工跟踪仅提醒，券商账户按授权执行卖出。</p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {accounts.length > 1 && <label className="flex items-center gap-1.5 text-xs text-zinc-600">
+          账户范围
+          <select className="max-w-44 rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs" value={accountId ?? ''} onChange={(event) => {
+            setConditions(undefined)
+            setIntents([])
+            setAccountId(event.target.value ? Number(event.target.value) : undefined)
+          }}>
+            <option value="">全部守护账户</option>
+            {accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
+          </select>
+        </label>}
+        <button type="button" className={primaryButton} disabled={busy} onClick={() => setEditor('new')}><Plus size={16} strokeWidth={1.5} aria-hidden="true" /> 配置卖出保护</button>
+        <button type="button" disabled={busy || globalHalt} className={`${secondaryButton} border-red-200 text-red-800 hover:bg-red-50`}
+          onClick={() => void mutate(() => api.haltExecution({ reason: '用户从盘中哨兵触发全局熔断' }), '全局实盘执行已熔断')}>
+          <ShieldAlert size={15} strokeWidth={1.5} aria-hidden="true" /> {globalHalt ? '全局已熔断' : '一键熔断'}
+        </button>
+      </div>
+    </div>
+    {execution && (execution.is_halted || execution.unresolved_unknown_count > 0) && <p role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+      {globalHalt ? '全局实盘执行已熔断。' : execution.is_halted ? '部分账户实盘执行已熔断。' : ''}
+      {execution.unresolved_unknown_count > 0 && <>待核对委托 <span className="font-num font-semibold">{execution.unresolved_unknown_count}</span> 笔，请先在券商核对。</>}
+    </p>}
+    {unfinished.length > 0 && <p role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">{unfinished.join('、')}暂未刷新，将自动重试。</p>}
+    {unknownIntents.length > 0 && <section aria-label="待核对委托" className="space-y-1 border-b border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+      <h3 className="font-semibold">待核对委托</h3>
+      <ul className="space-y-1">
+        {unknownIntents.map(intent => <li key={intent.id} className="font-num break-words">
+          #{intent.id} · {accounts.find(account => account.id === intent.account_id)?.name ?? `账户 ${intent.account_id}`} · {intent.symbol}
+          {' · '}{intent.side === 'SELL' ? '卖出' : '买入'} {intent.quantity.toLocaleString('zh-CN')} 股
+          {intent.broker_order_id && ` · 券商编号 ${intent.broker_order_id}`}
+        </li>)}
+      </ul>
+    </section>}
+    {!confirm && error && <p role="alert" className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800">{error}</p>}
+    {!scopedConditions?.length ? <p className="px-4 py-8 text-sm text-zinc-600">
+      {unfinished.includes('实盘条件单') ? '实盘条件单暂不可用' : scopedConditions ? '当前范围暂无确定性卖出条件单' : '正在读取实盘条件单…'}
+    </p> : <ul className="divide-y divide-zinc-200">
+      {scopedConditions.map((rule) => {
+        const account = accounts.find((item) => item.id === rule.account_id)
+        const latest = intents.find((intent) => intent.condition_id === rule.id)
+        const open = rule.status === 'ARMED' || rule.status === 'PAUSED'
+        const expired = Date.parse(rule.expires_at) <= Date.now()
+        const canResume = rule.status === 'PAUSED' && !expired
+        const canRearm = rule.status === 'REVOKED' || rule.status === 'EXPIRED' || (open && expired)
+        return <li key={rule.id} className="space-y-2.5 px-4 py-3.5">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <strong>{rule.name || rule.symbol}</strong>
+            <span className="font-num text-xs text-zinc-600">{rule.symbol} · #{rule.id}</span>
+            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-zinc-700">{armedKindLabels[rule.rule_kind]} · 卖出</span>
+            <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${rule.status === 'PAUSED' ? 'bg-amber-50 text-amber-900' : 'bg-blue-50 text-[#1D4ED8]'}`}>{armedStatusLabels[rule.status]}</span>
+          </div>
+          <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+            <div><dt className="text-zinc-600">守护账户</dt><dd className="font-num mt-0.5">{account?.name || `#${rule.account_id}`}</dd></div>
+            <div><dt className="text-zinc-600">{rule.rule_kind === 'HARD_STOP_LOSS' ? '止损触发价' : '回撤阈值'}</dt><dd className="font-num mt-0.5">{rule.rule_kind === 'HARD_STOP_LOSS' ? (rule.trigger_price ? `¥${rule.trigger_price}` : '—') : (rule.trailing_pct ? `${rule.trailing_pct}%` : '—')}</dd></div>
+            <div><dt className="text-zinc-600">高水位</dt><dd className="font-num mt-0.5">{rule.high_watermark ? `¥${rule.high_watermark}` : '—'}</dd></div>
+            <div><dt className="text-zinc-600">授权数量</dt><dd className="font-num mt-0.5">{rule.quantity_cap.toLocaleString('zh-CN')} 股</dd></div>
+            <div><dt className="text-zinc-600">授权到期</dt><dd className="font-num mt-0.5"><time dateTime={rule.expires_at}>{fmtChinaTime(rule.expires_at)}</time></dd></div>
+            <div><dt className="text-zinc-600">最近评估</dt><dd className="font-num mt-0.5">{rule.last_evaluated_at ? fmtChinaTime(rule.last_evaluated_at) : '—'}</dd></div>
+          </dl>
+          {rule.pause_reason && <p className="rounded bg-amber-50 px-2 py-1.5 text-xs font-medium text-amber-900">{armedPauseLabels[rule.pause_reason] ?? rule.pause_reason}</p>}
+          {latest && <p className="font-num break-words text-xs text-zinc-700">
+            委托 #{latest.id} · {executionIntentLabels[latest.status]}{latest.broker_order_id ? ` · 券商编号 ${latest.broker_order_id}` : ''}
+            {['PART_FILLED', 'UNKNOWN'].includes(latest.status) && ' · 请在券商核对未成交余量'}
+          </p>}
+          {(open || canRearm) && <div className="flex flex-wrap gap-2">
+            {canResume && <button type="button" className={secondaryButton} disabled={busy} onClick={() => { setError(''); setConfirm({ rule, operation: 'resume' }) }}>恢复保护</button>}
+            {open && <button type="button" className={secondaryButton} disabled={busy} onClick={() => { setError(''); setConfirm({ rule, operation: 'revoke' }) }}>撤销授权</button>}
+            {canRearm && <button type="button" className={secondaryButton} disabled={busy} onClick={() => setEditor(rule)}>重新授权</button>}
+          </div>}
+        </li>
+      })}
+    </ul>}
+    {editor && <MonitorRuleDialog arm initialAccountId={accountId} initialCondition={editor === 'new' ? undefined : editor}
+      onClose={() => setEditor(undefined)} onArmed={(condition) => {
+        setEditor(undefined)
+        onChanged()
+        if (accountId && accountId !== condition.account_id) {
+          setConditions(undefined)
+          setIntents([])
+          setAccountId(condition.account_id)
+        } else void refresh()
+      }} />}
+    {confirm && <WorkbenchDialog title={confirm.operation === 'resume' ? '恢复卖出保护' : '撤销卖出授权'} busy={busy} error={error} onClose={() => { setConfirm(undefined); setError('') }}>
+      <p className="font-num text-sm text-zinc-700">{confirm.rule.name || confirm.rule.symbol} · {armedKindLabels[confirm.rule.rule_kind]} #{confirm.rule.id}</p>
+      <p className="mt-2 text-sm text-zinc-600">{confirm.operation === 'resume' ? '恢复后将使用新的行情评估触发条件，移动止盈重新记录高水位。' : '撤销后将停止评估此条件。已发出的委托可在系统设置单独处理。'}</p>
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" className={secondaryButton} disabled={busy} onClick={() => { setConfirm(undefined); setError('') }}>取消</button>
+        <button type="button" className={primaryButton} disabled={busy} onClick={() => void mutate(
+          () => confirm.operation === 'resume' ? api.resumeCondition(confirm.rule.id) : api.revokeCondition(confirm.rule.id),
+          confirm.operation === 'resume' ? '卖出保护已恢复' : '卖出授权已撤销',
+        )}>{busy ? '处理中…' : '确认'}</button>
+      </div>
+    </WorkbenchDialog>}
+  </div>
+}
+
 function ModeBadge({ mode }: { mode: ExecutionMode }) {
   return <span className={`inline-flex whitespace-nowrap rounded-md px-1.5 py-1 font-medium ${mode === 'PAPER_AUTO' ? 'bg-blue-50 text-[#1D4ED8]' : 'bg-slate-100 text-zinc-700'}`}>{executionLabels[mode]}</span>
 }
@@ -451,10 +443,12 @@ function StatusBadge({ status }: { status: MonitorRule['status'] }) {
   </span>
 }
 
-function RowActions({ status, name, busy, onToggle, onDelete }: {
-  status: MonitorRule['status']; name: string; busy: boolean; onToggle: () => void; onDelete: () => void
+function RowActions({ status, name, busy, onEdit, onToggle, onDelete }: {
+  status: MonitorRule['status']; name: string; busy: boolean; onEdit?: () => void; onToggle: () => void; onDelete: () => void
 }) {
   return <div className="flex items-center gap-1 whitespace-nowrap">
+    {onEdit && status !== 'TRIGGERED' && <button type="button" aria-label={`编辑 ${name}`} disabled={busy}
+      className="min-h-8 cursor-pointer rounded px-1 text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50" onClick={onEdit}>编辑</button>}
     {status !== 'TRIGGERED' && <button type="button" aria-label={`${status === 'ACTIVE' ? '暂停' : '恢复'} ${name}`} disabled={busy} className="min-h-8 cursor-pointer rounded px-1 text-[#1D4ED8] hover:bg-blue-50 disabled:opacity-50" onClick={onToggle}>
       {status === 'ACTIVE' ? '暂停' : '恢复'}
     </button>}

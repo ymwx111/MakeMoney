@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     app_name: str = "MakeMoney"
     app_env: str = "development"
     database_url: str = f"sqlite:///{(DATA_DIR / 'makemoney.db').as_posix()}"
+    database_backup_dir: Path | None = None
+    enforce_session_token: bool = False
 
     # DeepSeek default LLM config (OpenAI-compatible)
     llm_provider: str = "deepseek"

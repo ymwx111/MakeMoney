@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agents.deepseek_engine import rank_screener_candidates_with_ai
+from app.agents.deepseek_engine import NEWS_COVERAGE_GAP, rank_screener_candidates_with_ai
 from app.api.monitor_routes import MonitorRuleCreate, create_monitor_rule
 from app.api.routes import _serialize_proposal
 from app.data.market_data import market_data, normalize_symbol
@@ -21,6 +21,7 @@ from app.models.entities import (
     TradeProposal,
     WatchlistItem,
 )
+from app.portfolio.context import build_guardian_context
 from app.quant.backtester import STRATEGY_TEMPLATES, run_ashare_backtest
 from app.quant.indicators import summarize_latest_indicators
 from app.quant.risk import evaluate_trade_risk
@@ -98,6 +99,8 @@ def tool_get_stock_snapshot(db: Session, query_or_symbol: str) -> dict[str, Any]
         metrics.append(f"20 日支撑 {data['support_20d']:.2f} 元、阻力 {data['resistance_20d']:.2f} 元")
     if metrics:
         summary += "，".join(metrics) + "。"
+    if not data["news_titles"]:
+        summary += NEWS_COVERAGE_GAP
     return _result(summary, data, "stock_snapshot", title, code)
 
 
@@ -279,7 +282,24 @@ def tool_run_backtest(
     return _result(summary, data, "backtest_run", title, str(run.id))
 
 
-def tool_get_portfolio_status(db: Session) -> dict[str, Any]:
+def tool_get_portfolio_status(
+    db: Session, *, account_id: int | None = None, symbol: str | None = None, paper: bool = False,
+) -> dict[str, Any]:
+    if not paper or account_id is not None:
+        context = build_guardian_context(db, account_id, symbol=symbol)
+        guardian = context["account"]
+        if guardian is not None:
+            holdings = context["holdings"]
+            lines = [f"守护账户 {guardian['name']}，当前范围内有 {len(holdings)} 条持仓记录。"]
+            for holding in holdings:
+                quantity = "未知" if holding["quantity"] is None else f"{holding['quantity']} 股"
+                lines.append(f"{holding['symbol']} {holding['name']}，持仓 {quantity}。")
+                for risk in holding["risk"]:
+                    lines.append(f"{risk['domain']} [{risk['status']}] {risk['verdict']}")
+            return _result("\n".join(lines), context)
+        if account_id is not None:
+            raise ValueError("未找到指定的守护账户")
+
     account = db.get(AccountState, 1)
     cash = account.cash if account else 500_000.0
     initial_capital = account.initial_capital if account else cash

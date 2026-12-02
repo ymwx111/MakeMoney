@@ -4,11 +4,13 @@ import json
 import math
 from datetime import datetime
 from threading import Lock
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import desc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.deepseek_engine import (
@@ -19,6 +21,7 @@ from app.agents.deepseek_engine import (
     _chat,
 )
 from app.core.database import get_db
+from app.core.runtime_guard import runtime_bootstrap
 from app.core.settings_store import (
     get_runtime_settings,
     mask_secret,
@@ -34,6 +37,7 @@ from app.models.entities import (
     AccountState,
     BacktestRun,
     DailyAnalysisReport,
+    GuardianAccount,
     Position,
     RecommendationRecord,
     SchedulerLog,
@@ -41,6 +45,7 @@ from app.models.entities import (
     TradeProposal,
     WatchlistItem,
 )
+from app.portfolio.accounts import AccountMode, create_guardian_account, list_guardian_accounts
 from app.quant.backtester import STRATEGY_TEMPLATES, run_ashare_backtest
 from app.quant.indicators import compute_indicators, summarize_latest_indicators
 from app.quant.risk import evaluate_trade_risk
@@ -52,6 +57,7 @@ from app.quant.screener import (
 from app.scheduler.jobs import run_daily_watchlist_analysis
 
 router = APIRouter(prefix="/api")
+router.add_api_route("/runtime/bootstrap", runtime_bootstrap, methods=["GET"])
 _trade_execution_lock = Lock()
 
 
@@ -124,6 +130,29 @@ class ResetAccountRequest(BaseModel):
     initial_capital: float = 500_000.0
 
 
+class GuardianAccountCreate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    mode: AccountMode = "MANUAL_TRACK"
+    broker_account_ref: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128),
+    ] | None = None
+    cash: Decimal | None = Field(default=None, max_digits=18, decimal_places=2)
+
+
+class GuardianAccountResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    mode: AccountMode
+    broker_account_ref: str | None
+    source: str
+    revision: int
+    as_of: str | None
+    coverage: str
+    cash: str | None
+
+
 class SettingsUpdateRequest(BaseModel):
     llm_provider: str | None = None
     llm_base_url: str | None = None
@@ -143,6 +172,13 @@ class SettingsUpdateRequest(BaseModel):
     briefing_enabled: bool | None = None
     qmt_enabled: bool | None = None
     qmt_gateway_url: str | None = None
+
+
+class TestLlmRequest(BaseModel):
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_fast_model: str | None = None
+    llm_reasoning_model: str | None = None
 
 
 # ---------- Helper Serializers ----------
@@ -899,6 +935,7 @@ def reject_trade_proposal(
 @router.post("/trades/account/reset")
 def reset_account(req: ResetAccountRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     with _trade_execution_lock:
+        # The paper ledger is independent of proposals and Guardian accounts.
         db.query(Position).delete()
         db.query(TradeOrder).delete()
         acc = db.get(AccountState, 1)
@@ -910,6 +947,22 @@ def reset_account(req: ResetAccountRequest, db: Session = Depends(get_db)) -> di
             db.add(AccountState(id=1, initial_capital=req.initial_capital, cash=req.initial_capital))
         db.commit()
         return {"ok": True, "account": _build_account_summary(db)}
+
+
+@router.get("/guardian/accounts", response_model=list[GuardianAccountResponse])
+def list_guardian_accounts_api(db: Session = Depends(get_db)) -> list[GuardianAccount]:
+    return list_guardian_accounts(db)
+
+
+@router.post("/guardian/accounts", status_code=201, response_model=GuardianAccountResponse)
+def create_guardian_account_api(req: GuardianAccountCreate, db: Session = Depends(get_db)) -> GuardianAccount:
+    try:
+        account = create_guardian_account(db, **req.model_dump())
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="账户名称或券商账户标识已存在") from exc
+    return account
 
 
 # ---------- 6. Settings & DeepSeek Test ----------
@@ -940,8 +993,13 @@ def update_settings_api(req: SettingsUpdateRequest, db: Session = Depends(get_db
 
 
 @router.post("/settings/test-llm")
-def test_llm_connection(db: Session = Depends(get_db)) -> dict[str, Any]:
+def test_llm_connection(req: TestLlmRequest | None = None, db: Session = Depends(get_db)) -> dict[str, Any]:
     cfg = get_runtime_settings(db)
+    if req is not None:
+        overrides = req.model_dump(exclude_none=True)
+        if overrides.get("llm_api_key", "").startswith("***"):
+            overrides.pop("llm_api_key")
+        cfg.update(overrides)
     client = _build_client(cfg)
     if not client:
         raise HTTPException(status_code=400, detail="尚未配置 DeepSeek API Key")

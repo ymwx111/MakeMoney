@@ -29,6 +29,11 @@ MANAGED_KEYS: dict[str, tuple[type, Any]] = {
 }
 
 
+def session_token_is_required() -> bool:
+    # Startup settings are controlled by the process environment.
+    return settings.enforce_session_token or settings.app_env.strip().lower() in {"production", "live"}
+
+
 def _cast(raw: str, typ: type) -> Any:
     if typ is bool:
         return raw.strip().lower() in ("1", "true", "yes", "on")

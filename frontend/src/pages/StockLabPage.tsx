@@ -9,18 +9,20 @@ import {
   X,
   BellPlus,
 } from 'lucide-react'
-import { api, fmtPct, pctClass, ratingMeta, type AccountSummary, type StockOverview, type TradeProposal, type WatchlistRow } from '../api/client'
+import { api, fmtChinaTime, fmtPct, fmtYuan, pctClass, ratingMeta, type AccountSummary, type GuardianHolding, type JournalMemory, type RiskEvidence, type StockOverview, type TradeProposal, type WatchlistRow } from '../api/client'
 import { KlineChart } from '../components/KlineChart'
 import { RiskChecks } from '../components/RiskChecks'
 import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
-import { MonitorRuleDialog, secondaryButton } from './MonitorPage'
+import { MonitorRuleDialog } from '../components/MonitorRuleDialog'
+import { panelClass, secondaryButton } from '../components/workbenchStyles'
 
 interface Props {
   symbol: string
-  watchlist: WatchlistRow[]
+  watchlist: (Pick<WatchlistRow, 'symbol' | 'name'> & Partial<Pick<WatchlistRow, 'change_pct'>>)[]
   watchlistSymbols: Set<string>
   account: AccountSummary | undefined
+  guardianAccountId?: number
   onSelectSymbol: (symbol: string) => void
   onChanged: () => Promise<void>
   onMonitorChanged: () => void
@@ -30,6 +32,73 @@ const actionLabels: Record<string, string> = {
   BUY: '建议买入',
   HOLD: '中性持有 / 观望',
   SELL: '建议卖出',
+}
+
+const riskDomains: Record<RiskEvidence['domain'], string> = {
+  DISCLOSURE: '公告', REDUCTION: '减持', UNLOCK: '解禁', FINANCIAL: '财务', FUND_FLOW: '资金流',
+}
+
+function StockGuardianContext({ accountId, symbol }: { accountId: number; symbol: string }) {
+  const [holding, setHolding] = useState<GuardianHolding | null>()
+  const [memories, setMemories] = useState<JournalMemory[]>()
+  const [errors, setErrors] = useState<string[]>([])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const code = symbol.match(/\d{6}/)?.[0] ?? symbol
+    void Promise.allSettled([
+      api.getGuardianOverview(accountId, controller.signal),
+      api.listJournal(controller.signal, { account_id: accountId, symbol: code }),
+    ]).then(([overview, journal]) => {
+      if (controller.signal.aborted) return
+      const failed: string[] = []
+      if (overview.status === 'fulfilled') setHolding(overview.value.holdings.find((row) => row.symbol === code) ?? null)
+      else failed.push('持仓与风险证据')
+      if (journal.status === 'fulfilled') setMemories(journal.value.slice(0, 3))
+      else failed.push('交易记忆')
+      setErrors(failed)
+    })
+    return () => controller.abort()
+  }, [accountId, symbol])
+
+  return <section aria-label="守护账户标的档案" className={`space-y-3 p-4 ${panelClass}`}>
+    <header className="flex flex-wrap items-center gap-2">
+      <h2 className="text-sm font-semibold">守护账户标的档案</h2>
+      <span className="font-num text-xs text-zinc-600">{symbol}</span>
+    </header>
+    {errors.length > 0 && <p role="status" className="text-sm text-amber-800">{errors.join('、')}暂时无法读取。</p>}
+    {holding === undefined && !errors.includes('持仓与风险证据') && <p className="text-xs text-zinc-600">正在读取本地持仓与风险证据…</p>}
+    {holding === null && <p className="text-xs text-zinc-600">该标的暂无本地持仓。</p>}
+    {holding && <>
+      <p className="font-num text-sm text-zinc-700">
+        {holding.name || holding.symbol} · 持有 {holding.quantity ?? '—'} 股 · 成本 {fmtYuan(holding.avg_cost == null ? null : Number(holding.avg_cost))}
+        {holding.quote_as_of && <> · 行情 <time dateTime={holding.quote_as_of}>{fmtChinaTime(holding.quote_as_of)}</time></>}
+      </p>
+      <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+        {holding.risk.map((item) => <li key={item.domain} className="rounded-lg border border-zinc-200 bg-slate-50 px-2.5 py-2 text-xs">
+          <p className="flex flex-wrap items-center gap-1.5 font-medium">{riskDomains[item.domain]}
+            <span className={item.status === 'OK' ? 'text-blue-800' : 'text-amber-800'}>{item.status}</span>
+          </p>
+          <p className="mt-1 break-words text-zinc-600">{item.verdict}</p>
+          {item.as_of && <time dateTime={item.as_of} className="font-num mt-1 block text-zinc-600">{fmtChinaTime(item.as_of)}</time>}
+          {item.events.slice(0, 2).map((entry) => <div key={entry.id} className="mt-1 break-words">
+            {entry.source_url && /^https?:\/\//i.test(entry.source_url)
+              ? <a href={entry.source_url} target="_blank" rel="noreferrer" className="text-[#1D4ED8] underline">{entry.title}</a>
+              : <span className="text-zinc-700">{entry.title}</span>}
+          </div>)}
+        </li>)}
+      </ul>
+    </>}
+    {memories && <div className="border-t border-zinc-200 pt-3">
+      <h3 className="text-xs font-semibold text-zinc-700">标的交易记忆</h3>
+      {memories.length ? <ul className="mt-2 space-y-2 text-xs text-zinc-700">
+        {memories.map((item) => <li key={item.id} className="min-w-0 break-words">
+          <strong>{item.title}</strong> <span className="font-num text-zinc-600">#{item.id}</span>
+          <p className="mt-0.5 line-clamp-2">{item.content}</p>
+        </li>)}
+      </ul> : <p className="mt-1 text-xs text-zinc-600">暂无该标的交易记忆。</p>}
+    </div>}
+  </section>
 }
 
 function parseThesisItems(raw: string): string[] {
@@ -46,7 +115,7 @@ function parseThesisItems(raw: string): string[] {
   return text.split(/\r?\n/).map((line) => line.trim().replace(/^(?:\d+[.)、．）]\s*|[-*]\s+)/, '')).filter(Boolean)
 }
 
-export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onSelectSymbol, onChanged, onMonitorChanged }: Props) {
+export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, guardianAccountId, onSelectSymbol, onChanged, onMonitorChanged }: Props) {
   const { showToast } = useToast()
   const [stockData, setStockData] = useState<(StockOverview & { requestedSymbol: string }) | null>(null)
   const [loading, setLoading] = useState(false)
@@ -225,7 +294,9 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
       }} />}
 
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
+        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <span className="font-num font-semibold">{symbol}</span> 行情暂不可用 · {error}
+        </div>
       )}
 
       <div role="group" aria-label="自选股快捷切换" className="flex min-w-0 items-center gap-3 rounded-xl border border-zinc-200 bg-white px-3 py-2">
@@ -244,11 +315,13 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
               }`}
             >
               {item.name}
-              <span className={`font-num ${pctClass(item.change_pct)}`}>{fmtPct(item.change_pct)}</span>
+              {item.change_pct != null && <span className={`font-num ${pctClass(item.change_pct)}`}>{fmtPct(item.change_pct)}</span>}
             </button>
           ))}
         </div>
       </div>
+
+      {guardianAccountId !== undefined && <StockGuardianContext key={`${guardianAccountId}:${activeSymbol}`} accountId={guardianAccountId} symbol={activeSymbol} />}
 
       {loading && !overview ? (
         <div className="h-96 animate-pulse rounded-xl border border-zinc-200 bg-white" />
@@ -297,7 +370,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
                     }}
                     className="font-num mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                   />
-                  <span className="mt-1 block font-normal text-zinc-500">最新价 {latestPrice > 0 ? `¥${latestPrice.toFixed(2)}` : '--'}</span>
+                  <span className="font-num mt-1 block font-normal text-zinc-500">最新价 {latestPrice > 0 ? `¥${latestPrice.toFixed(2)}` : '--'}</span>
                 </label>
                 <label className="text-xs font-medium text-zinc-600">
                   买入数量（股）
@@ -315,7 +388,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
                     }}
                     className="font-num mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                   />
-                  <span className="mt-1 block font-normal text-zinc-500">每手 100 股，按整手买入</span>
+                  <span className="font-num mt-1 block font-normal text-zinc-500">每手 100 股，按整手买入</span>
                 </label>
               </div>
 
@@ -393,11 +466,11 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
 
           {/* Main Asymmetric Grid: Chart (7) + News (5) */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-8">
+            <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-8">
               <KlineChart data={overview.kline} height={360} />
             </div>
 
-            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
+            <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
               <div className="mb-3 flex items-center gap-2">
                 <Newspaper className="h-4 w-4 text-[#1D4ED8]" />
                 <h2 className="text-sm font-semibold text-zinc-900">近期个股资讯与舆情</h2>
@@ -440,7 +513,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onS
                     </time>
                   )}
                   <span
-                    className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${ratingMeta(latestReport.rating).cls}`}
+                    className={`font-num rounded-md border px-2.5 py-1 text-xs font-semibold ${ratingMeta(latestReport.rating).cls}`}
                   >
                     {ratingMeta(latestReport.rating).label} · {latestReport.score} 分 (置信度 {latestReport.confidence}%)
                   </span>

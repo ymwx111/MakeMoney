@@ -1,14 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
+    Date,
     DateTime,
+    DDL,
     Float,
+    ForeignKey,
+    Index,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -349,3 +356,373 @@ class TradeJournalMemory(Base):
     symbol: Mapped[str] = mapped_column(String(16), default="")
     source: Mapped[str] = mapped_column(String(24), default="USER")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+
+
+class GuardianAccount(Base):
+    __tablename__ = "guardian_accounts"
+    __table_args__ = (
+        CheckConstraint("mode IN ('MANUAL_TRACK', 'QMT_SIM', 'QMT_LIVE', 'PAPER')", name="ck_guardian_accounts_mode"),
+        CheckConstraint("coverage IN ('FULL', 'PARTIAL')", name="ck_guardian_accounts_coverage"),
+        UniqueConstraint("mode", "name", name="uq_guardian_accounts_mode_name"),
+        UniqueConstraint("mode", "broker_account_ref", name="uq_guardian_accounts_broker_ref"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    mode: Mapped[str] = mapped_column(String(16))
+    broker_account_ref: Mapped[str | None] = mapped_column(String(128))
+    source: Mapped[str] = mapped_column(String(32), server_default="MANUAL_EDIT")
+    revision: Mapped[int] = mapped_column(Integer, server_default="0")
+    as_of: Mapped[str | None] = mapped_column(String(40))  # ISO 8601 with UTC offset
+    coverage: Mapped[str] = mapped_column(String(16), server_default="PARTIAL")
+    cash: Mapped[str | None] = mapped_column(Text)  # Exact decimal in CNY
+
+
+class AccountHolding(Base):
+    __tablename__ = "account_holdings"
+    __table_args__ = (
+        UniqueConstraint("account_id", "exchange", "symbol", name="uq_account_holdings_instrument"),
+        UniqueConstraint("legacy_real_holding_id", name="uq_account_holdings_legacy_id"),
+        Index("ix_account_holdings_exchange_symbol", "exchange", "symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(64), server_default="")
+    quantity: Mapped[int | None] = mapped_column(Integer)
+    sellable: Mapped[int | None] = mapped_column(Integer)
+    avg_cost: Mapped[str | None] = mapped_column(Text)  # Exact decimal in CNY per share
+    stop_loss_price: Mapped[str | None] = mapped_column(Text)
+    take_profit_price: Mapped[str | None] = mapped_column(Text)
+    notes: Mapped[str] = mapped_column(Text, server_default="")
+    legacy_real_holding_id: Mapped[int | None] = mapped_column(Integer)
+
+
+class HoldingImportBatch(Base):
+    __tablename__ = "holding_import_batches"
+    __table_args__ = (
+        CheckConstraint("kind IN ('HOLDING', 'TRADE')", name="ck_holding_import_batches_kind"),
+        CheckConstraint("coverage IN ('FULL', 'PARTIAL')", name="ck_holding_import_batches_coverage"),
+        CheckConstraint("status IN ('PREVIEWED', 'CONFIRMED')", name="ck_holding_import_batches_status"),
+        Index("ix_holding_import_batches_account_id", "account_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    base_revision: Mapped[int] = mapped_column(Integer)
+    source_kind: Mapped[str] = mapped_column(String(32))
+    file_hash: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))
+    coverage: Mapped[str] = mapped_column(String(16))
+    captured_at: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16), server_default="PREVIEWED")
+    warnings: Mapped[list[str]] = mapped_column(JSON)
+    confirmation_summary: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+
+class HoldingImportRow(Base):
+    __tablename__ = "holding_import_rows"
+    __table_args__ = (UniqueConstraint("batch_id", "row_number", name="uq_holding_import_rows_number"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("holding_import_batches.id", ondelete="CASCADE"))
+    row_number: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))
+    raw: Mapped[dict] = mapped_column(JSON)
+    normalized: Mapped[dict] = mapped_column(JSON)
+    warnings: Mapped[list[str]] = mapped_column(JSON)
+    resolution: Mapped[str | None] = mapped_column(String(16))
+
+
+class ManualTradeRecord(Base):
+    __tablename__ = "manual_trade_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "trade_date", "exchange", "broker_trade_id", name="uq_manual_trade_records_broker_fill",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    batch_id: Mapped[int] = mapped_column(ForeignKey("holding_import_batches.id", ondelete="CASCADE"))
+    trade_date: Mapped[str] = mapped_column(String(10))
+    trade_time: Mapped[str | None] = mapped_column(String(24))
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(64), server_default="")
+    broker_trade_id: Mapped[str] = mapped_column(String(128))
+    side: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[int] = mapped_column(Integer)
+    price: Mapped[str] = mapped_column(Text)
+    amount: Mapped[str | None] = mapped_column(Text)
+    commission: Mapped[str | None] = mapped_column(Text)
+    stamp_duty: Mapped[str | None] = mapped_column(Text)
+    transfer_fee: Mapped[str | None] = mapped_column(Text)
+    fees: Mapped[str | None] = mapped_column(Text)
+
+
+class RiskFetchRecord(Base):
+    __tablename__ = "risk_fetch_records"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('OK', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'ERROR', 'UNSUPPORTED')",
+            name="ck_risk_fetch_records_status",
+        ),
+        CheckConstraint(
+            "completeness IN ('COMPLETE', 'PARTIAL', 'UNKNOWN') AND (status = 'OK' OR completeness != 'COMPLETE')",
+            name="ck_risk_fetch_records_completeness",
+        ),
+        CheckConstraint("window_start <= window_end", name="ck_risk_fetch_records_window"),
+        Index("ix_risk_fetch_records_instrument_domain", "exchange", "symbol", "domain", "id"),
+        Index("ix_risk_fetch_records_fetched_at", "fetched_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(16))
+    domain: Mapped[str] = mapped_column(String(16))
+    window_start: Mapped[date] = mapped_column(Date)
+    window_end: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16))
+    completeness: Mapped[str] = mapped_column(String(16))
+    as_of: Mapped[date | None] = mapped_column(Date)
+    fetched_at: Mapped[str] = mapped_column(String(40))
+    detail: Mapped[str] = mapped_column(Text, default="")
+    evidence_refs: Mapped[list[int]] = mapped_column(JSON, default=list)
+    rate_limited_sources: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+
+class RiskEvent(Base):
+    __tablename__ = "risk_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fetch_id: Mapped[int] = mapped_column(ForeignKey("risk_fetch_records.id", ondelete="CASCADE"), index=True)
+    event_date: Mapped[date] = mapped_column(Date)
+    title: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(32))
+    source_url: Mapped[str | None] = mapped_column(Text)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class NotificationOutbox(Base):
+    __tablename__ = "notification_outbox"
+    __table_args__ = (
+        CheckConstraint("channel IN ('feishu', 'wecom')", name="ck_notification_outbox_channel"),
+        CheckConstraint(
+            "delivery_state IN ('PENDING', 'SENDING', 'RETRY', 'SENT', 'FAILED')",
+            name="ck_notification_outbox_delivery_state",
+        ),
+        Index("ix_notification_outbox_delivery", "delivery_state", "next_attempt_at"),
+        Index("ix_notification_outbox_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(160), unique=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="SET NULL"))
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("risk_events.id", ondelete="SET NULL"))
+    trade_date: Mapped[str] = mapped_column(String(10))
+    channel: Mapped[str] = mapped_column(String(16))
+    todo_code: Mapped[str] = mapped_column(String(20), unique=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    delivery_state: Mapped[str] = mapped_column(String(16), default="PENDING")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[str | None] = mapped_column(String(40))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(String(40))
+    updated_at: Mapped[str] = mapped_column(String(40))
+
+
+class GuardianJournalScope(Base):
+    __tablename__ = "guardian_journal_scopes"
+
+    memory_id: Mapped[int] = mapped_column(ForeignKey("trade_journal_memories.id", ondelete="CASCADE"), primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="RESTRICT"), index=True)
+
+
+class BrokerOrder(Base):
+    __tablename__ = "broker_orders"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "broker_trading_day", "exchange", "broker_order_id", name="uq_broker_orders_identity",
+        ),
+        UniqueConstraint("account_id", "short_remark_token", name="uq_broker_orders_remark_token"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    broker_trading_day: Mapped[str] = mapped_column(String(10))
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(16))
+    broker_order_id: Mapped[str | None] = mapped_column(String(64))
+    side: Mapped[str] = mapped_column(String(4))
+    quantity: Mapped[int] = mapped_column(Integer)
+    price: Mapped[str] = mapped_column(Text)
+    filled_quantity: Mapped[int] = mapped_column(Integer, server_default="0")
+    remaining_quantity: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20))
+    short_remark_token: Mapped[str | None] = mapped_column(String(20))
+    source: Mapped[str] = mapped_column(String(16))
+
+
+class BrokerTrade(Base):
+    __tablename__ = "broker_trades"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "broker_trading_day", "exchange", "broker_trade_id", name="uq_broker_trades_identity",
+        ),
+        Index("ix_broker_trades_order", "account_id", "broker_trading_day", "exchange", "broker_order_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    broker_trading_day: Mapped[str] = mapped_column(String(10))
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(16))
+    broker_trade_id: Mapped[str] = mapped_column(String(64))
+    broker_order_id: Mapped[str] = mapped_column(String(64))
+    side: Mapped[str] = mapped_column(String(4))
+    quantity: Mapped[int] = mapped_column(Integer)
+    price: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(16))
+
+
+class BrokerEventLog(Base):
+    __tablename__ = "broker_event_logs"
+    __table_args__ = (
+        UniqueConstraint("session_epoch", "seq", name="uq_broker_event_logs_sequence"),
+        Index("ix_broker_event_logs_account_day_name", "account_id", "broker_trading_day", "name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    session_epoch: Mapped[str] = mapped_column(String(64))
+    # Locally recorded day-end snapshots have no wire sequence.
+    seq: Mapped[int | None] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(32))
+    ts: Mapped[str] = mapped_column(String(40))
+    payload: Mapped[dict] = mapped_column(JSON)
+    broker_trading_day: Mapped[str | None] = mapped_column(String(10))
+
+
+class ExecutionHaltState(Base):
+    __tablename__ = "execution_halts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    is_halted: Mapped[bool] = mapped_column(Boolean, server_default="1")
+    reason: Mapped[str] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    triggered_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resumed_by: Mapped[str | None] = mapped_column(String(64))
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (Index("uq_execution_halts_scope", func.coalesce(account_id, -1), unique=True),)
+
+
+class ArmedConditionalOrder(Base):
+    __tablename__ = "armed_conditional_orders"
+    __table_args__ = (
+        CheckConstraint("side = 'SELL'", name="ck_armed_conditions_sell"),
+        CheckConstraint("rule_kind IN ('HARD_STOP_LOSS', 'TRAILING_TAKE_PROFIT')", name="ck_armed_conditions_kind"),
+        CheckConstraint("quantity_cap > 0", name="ck_armed_conditions_quantity"),
+        CheckConstraint("status IN ('ARMED', 'PAUSED', 'TRIGGERED', 'EXPIRED', 'REVOKED')", name="ck_armed_conditions_status"),
+        Index("ix_armed_conditions_account_status", "account_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="RESTRICT"))
+    symbol: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(64), server_default="")
+    rule_kind: Mapped[str] = mapped_column(String(24))
+    side: Mapped[str] = mapped_column(String(4), server_default="SELL")
+    trigger_price: Mapped[str | None] = mapped_column(Text)
+    trailing_pct: Mapped[str | None] = mapped_column(Text)
+    high_watermark: Mapped[str | None] = mapped_column(Text)
+    quantity_cap: Mapped[int] = mapped_column(Integer)
+    min_price_floor: Mapped[str | None] = mapped_column(Text)
+    grant_hash: Mapped[str] = mapped_column(String(64))
+    armed_by: Mapped[str] = mapped_column(String(64))
+    armed_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(16), server_default="ARMED")
+    pause_reason: Mapped[str | None] = mapped_column(Text)
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_price: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class OrderIntent(Base):
+    __tablename__ = "order_intents"
+    __table_args__ = (
+        CheckConstraint("side IN ('BUY', 'SELL')", name="ck_order_intents_side"),
+        CheckConstraint("order_type = 'LIMIT'", name="ck_order_intents_type"),
+        CheckConstraint("quantity > 0", name="ck_order_intents_quantity"),
+        CheckConstraint(
+            "status IN ('DRAFT', 'AUTHORIZED', 'RESERVED', 'DISPATCHING', 'ACKNOWLEDGED', 'PART_FILLED', "
+            "'FILLED', 'CANCEL_PENDING', 'CANCELED', 'REJECTED', 'BLOCKED', 'UNKNOWN')",
+            name="ck_order_intents_status",
+        ),
+        CheckConstraint(
+            "length(client_order_token) BETWEEN 1 AND 20 AND client_order_token NOT GLOB '*[^A-Za-z0-9]*'",
+            name="ck_order_intents_token",
+        ),
+        Index("ix_order_intents_account_symbol_status", "account_id", "symbol", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="RESTRICT"))
+    symbol: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(64), server_default="")
+    side: Mapped[str] = mapped_column(String(4))
+    order_type: Mapped[str] = mapped_column(String(12), server_default="LIMIT")
+    price: Mapped[str] = mapped_column(Text)
+    quantity: Mapped[int] = mapped_column(Integer)
+    source: Mapped[str] = mapped_column(String(32))
+    condition_id: Mapped[int | None] = mapped_column(ForeignKey("armed_conditional_orders.id", ondelete="RESTRICT"))
+    grant_hash: Mapped[str | None] = mapped_column(String(64))
+    confirmation_token_hash: Mapped[str | None] = mapped_column(String(64))
+    account_revision: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20), server_default="DRAFT")
+    client_order_token: Mapped[str] = mapped_column(String(20), unique=True)
+    broker_order_id: Mapped[str | None] = mapped_column(String(64))
+    reserved_cash: Mapped[str] = mapped_column(Text, server_default="0")
+    reserved_qty: Mapped[int] = mapped_column(Integer, server_default="0")
+    risk_checks_json: Mapped[list[dict]] = mapped_column(JSON, server_default="[]")
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+# V1 DDL is shared with revision 0006 and must retain its historical schema contract.
+# Reconciliation applies broker evidence with the ledger write, including callback-only syncs.
+BROKER_INTENT_TRIGGER_DDL_V1 = {
+    f"sync_order_intent_{operation.lower()}": f"""
+        CREATE TRIGGER sync_order_intent_{operation.lower()}
+        AFTER {operation} ON broker_orders
+        WHEN NEW.source = 'PLATFORM' AND NEW.short_remark_token IS NOT NULL
+          AND (NEW.broker_order_id IS NOT NULL OR NEW.status IN ('UNKNOWN', 'BLOCKED', 'REJECTED'))
+        BEGIN
+            UPDATE order_intents
+            SET broker_order_id = COALESCE(NEW.broker_order_id, broker_order_id),
+                status = NEW.status,
+                reserved_cash = CASE WHEN NEW.status IN ('FILLED', 'CANCELED', 'REJECTED', 'BLOCKED')
+                                     THEN '0' ELSE reserved_cash END,
+                reserved_qty = CASE WHEN NEW.side = 'SELL' AND NEW.status NOT IN
+                                         ('FILLED', 'CANCELED', 'REJECTED', 'BLOCKED')
+                                    THEN NEW.remaining_quantity ELSE 0 END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE account_id = NEW.account_id AND client_order_token = NEW.short_remark_token
+              AND symbol = NEW.symbol AND side = NEW.side AND quantity = NEW.quantity
+              AND status IN ('DISPATCHING', 'UNKNOWN', 'ACKNOWLEDGED', 'PART_FILLED', 'CANCEL_PENDING');
+        END
+    """
+    for operation in ("INSERT", "UPDATE")
+}
+OrderIntent.__table__.add_is_dependent_on(BrokerOrder.__table__)
+for trigger_ddl in BROKER_INTENT_TRIGGER_DDL_V1.values():
+    event.listen(OrderIntent.__table__, "after_create", DDL(trigger_ddl).execute_if(dialect="sqlite"))

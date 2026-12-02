@@ -1,84 +1,73 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  LayoutDashboard,
-  LineChart,
-  Filter,
-  FlaskConical,
-  Briefcase,
-  Settings,
-  TrendingUp,
-  Users,
-  Radar,
-} from 'lucide-react'
-import { api, type DashboardData, type MonitorStatus, type WatchlistRow } from './api/client'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { ShieldAlert, TrendingUp } from 'lucide-react'
+import { api, type ExecutionStatus, type GuardianAccount, type GuardianOverview, type MonitorStatus, type WatchlistRow } from './api/client'
+import { StockSearchSelect } from './components/StockSearchSelect'
 import { ToastProvider } from './components/Toast'
-import { AgentTeamPage } from './pages/AgentTeamPage'
-import { DashboardPage } from './pages/DashboardPage'
+import { NAV_ITEMS, type RouteNavigate, type WorkbenchTab, type MonitorTab, type ResearchTab, type TradeDeskTab } from './navigation'
+import { GuardianHomePage } from './pages/GuardianHomePage'
 import { MonitorPage } from './pages/MonitorPage'
-import { StockLabPage } from './pages/StockLabPage'
-import { ScreenerPage } from './pages/ScreenerPage'
-import { StrategyLabPage, type StrategyFocus } from './pages/StrategyLabPage'
-import { TradeDeskPage } from './pages/TradeDeskPage'
-import { SettingsPage } from './pages/SettingsPage'
+import { ResearchHubPage } from './pages/ResearchHubPage'
 
-const NAV_ITEMS = [
-  { id: 'agent-team', label: 'AI 投研团队', icon: Users },
-  { id: 'dashboard', label: '今日驾驶舱', icon: LayoutDashboard },
-  { id: 'monitor', label: '盘中盯盘与条件单', icon: Radar },
-  { id: 'stock-lab', label: '个股 AI 投研室', icon: LineChart },
-  { id: 'screener', label: '智能选股推荐', icon: Filter },
-  { id: 'strategy-lab', label: '策略实验室', icon: FlaskConical },
-  { id: 'trade-desk', label: '账本与复盘', icon: Briefcase },
-  { id: 'settings', label: '系统设置', icon: Settings },
-]
-
-const emptyWatchlist: WatchlistRow[] = []
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then(module => ({ default: module.SettingsPage })))
+const TradeDeskPage = lazy(() => import('./pages/TradeDeskPage').then(module => ({ default: module.TradeDeskPage })))
 
 export default function App() {
   return <ToastProvider><Workbench /></ToastProvider>
 }
 
 function Workbench() {
-  const [activeTab, setActiveTab] = useState('agent-team')
-  const [strategyFocus, setStrategyFocus] = useState<StrategyFocus>()
-  const [monitorTab, setMonitorTab] = useState<'rules' | 'strategies'>('rules')
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>('guardian-home')
+  const [researchSubTab, setResearchSubTab] = useState<ResearchTab>('team')
+  const [monitorSubTab, setMonitorSubTab] = useState<MonitorTab>('rules')
+  const [tradeDeskSubTab, setTradeDeskSubTab] = useState<TradeDeskTab>('ledger')
+  const [symbol, setSymbol] = useState('600519')
+  const [accounts, setAccounts] = useState<GuardianAccount[]>([])
+  const [accountsError, setAccountsError] = useState('')
+  const [accountId, setAccountId] = useState<number>()
+  const [watchlist, setWatchlist] = useState<Pick<WatchlistRow, 'symbol' | 'name'>[]>([])
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null)
   const [monitorEnabled, setMonitorEnabled] = useState<boolean>()
-  const [selectedSymbol, setSelectedSymbol] = useState('600519')
-  const [dashboard, setDashboard] = useState<DashboardData | null>(null)
-  const [loadingDash, setLoadingDash] = useState(true)
-  const dashboardRequest = useRef(0)
-  const monitorRequest = useRef<AbortController | null>(null)
-  const watchlist = dashboard?.watchlist ?? emptyWatchlist
-  const watchlistSymbols = useMemo(() => new Set(watchlist.map(({ symbol }) => symbol)), [watchlist])
+  const [monitorHost, setMonitorHost] = useState<GuardianOverview['monitor_host']>()
+  const [execution, setExecution] = useState<ExecutionStatus | null>(null)
+  const [health, setHealth] = useState<'checking' | 'online' | 'offline'>('checking')
+  const watchlistSymbols = useMemo(() => new Set(watchlist.map(row => row.symbol)), [watchlist])
 
-  const refreshDashboard = useCallback(async () => {
-    const request = ++dashboardRequest.current
-    setLoadingDash(true)
+  const refreshAccounts = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await api.getDashboard()
-      if (request === dashboardRequest.current) setDashboard(data)
-    } catch (err) {
-      if (request === dashboardRequest.current) console.error('Failed to load dashboard:', err)
-    } finally {
-      if (request === dashboardRequest.current) setLoadingDash(false)
+      const rows = (await api.getGuardianAccounts(signal)).filter(row => row.mode !== 'PAPER')
+      if (signal?.aborted) return
+      setAccounts(rows)
+      setAccountId(previous => rows.some(row => row.id === previous) ? previous : rows[0]?.id)
+      setAccountsError('')
+    } catch (failure) {
+      if (!signal?.aborted) setAccountsError(failure instanceof Error ? failure.message : '守护账户读取失败')
     }
   }, [])
 
-  useEffect(() => {
-    void refreshDashboard()
-    return () => { dashboardRequest.current++ }
-  }, [refreshDashboard])
-
-  const refreshMonitorStatus = useCallback(async () => {
-    monitorRequest.current?.abort()
-    const request = new AbortController()
-    monitorRequest.current = request
+  const refreshWatchlist = useCallback(async (signal?: AbortSignal) => {
     try {
-      const status = await api.getMonitorStatus(request.signal)
-      if (!request.signal.aborted) setMonitorStatus(status)
+      const { items } = await api.getWatchlist(signal)
+      if (!signal?.aborted) setWatchlist(items)
     } catch {
-      // Keep the last confirmed count and retry on the next poll.
+      // Keep local navigation available when the watchlist request fails.
+    }
+  }, [])
+
+  const refreshMonitor = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const data = await api.getMonitorStatus(signal)
+      if (!signal?.aborted) setMonitorStatus(data)
+    } catch {
+      if (!signal?.aborted) setMonitorStatus(null)
+    }
+  }, [])
+
+  const refreshExecution = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const data = await api.getExecutionStatus(undefined, signal)
+      if (!signal?.aborted) setExecution(data)
+    } catch {
+      // Retain a previously reported halt or unresolved order during a connection failure.
     }
   }, [])
 
@@ -91,170 +80,114 @@ function Workbench() {
     }
   }, [])
 
-  useEffect(() => { void refreshAutomation() }, [refreshAutomation])
+  const refreshStatus = useCallback(() => {
+    void refreshMonitor()
+    void refreshExecution()
+  }, [refreshMonitor, refreshExecution])
+
   useEffect(() => {
-    void refreshMonitorStatus()
-    const timer = window.setInterval(refreshMonitorStatus, (monitorStatus?.interval_seconds ?? 15) * 1000)
-    return () => {
-      window.clearInterval(timer)
-      monitorRequest.current?.abort()
+    const request = new AbortController()
+    void refreshAccounts(request.signal)
+    void refreshWatchlist(request.signal)
+    void refreshAutomation()
+    return () => request.abort()
+  }, [refreshAccounts, refreshWatchlist, refreshAutomation])
+
+  useEffect(() => {
+    const request = new AbortController()
+    async function poll() {
+      try {
+        const data = await api.getHealth(request.signal)
+        if (!request.signal.aborted) setHealth(data.status === 'ok' ? 'online' : 'offline')
+      } catch {
+        if (!request.signal.aborted) setHealth('offline')
+      }
+      if (!request.signal.aborted) await Promise.all([refreshMonitor(request.signal), refreshExecution(request.signal)])
     }
-  }, [refreshMonitorStatus, monitorStatus?.interval_seconds])
+    void poll()
+    const timer = window.setInterval(poll, 15_000)
+    return () => {
+      request.abort()
+      window.clearInterval(timer)
+    }
+  }, [refreshMonitor, refreshExecution])
 
-  const openStock = (symbol: string) => {
-    setSelectedSymbol(symbol)
-    setActiveTab('stock-lab')
-  }
+  const navigate: RouteNavigate = useCallback(intent => {
+    if (intent.accountId != null) setAccountId(intent.accountId)
+    if (intent.symbol) setSymbol(intent.symbol)
+    if (intent.researchSubTab) setResearchSubTab(intent.researchSubTab)
+    if (intent.monitorSubTab) setMonitorSubTab(intent.monitorSubTab)
+    if (intent.tradeDeskSubTab) setTradeDeskSubTab(intent.tradeDeskSubTab)
+    setActiveTab(intent.tab)
+  }, [])
 
-  const navigate = (tab: string, focus?: StrategyFocus) => {
-    if (tab === 'strategy-lab') setStrategyFocus(focus)
-    if (tab === 'monitor') setMonitorTab('rules')
-    setActiveTab(tab)
-  }
-
-  const pendingCount = dashboard?.pending_proposals?.length || 0
   const unreadCount = monitorStatus?.unread_alerts_count ?? 0
+  const heartbeatLabel = execution?.is_halted ? '执行熔断'
+    : health === 'offline' ? '宿主离线'
+    : health === 'checking' ? '检测宿主'
+    : !execution || monitorEnabled == null || !monitorStatus ? '状态待核验'
+    : monitorEnabled === false ? '宿主在线 · 哨兵关闭'
+    : monitorHost?.status === 'STALE' ? '监控心跳陈旧'
+    : monitorHost?.status === 'ERROR' ? '监控心跳待确认'
+    : '宿主在线 · 哨兵可达'
+  const warning = execution?.is_halted || health === 'offline' || !execution || monitorEnabled !== true || !monitorStatus || monitorHost?.status !== 'OK'
+  const selectedNav = NAV_ITEMS.find(item => item.id === activeTab)
 
   return (
     <div className="flex min-h-[100dvh] bg-[#F8FAFC] text-[#18181B]">
-      {/* Persistent Left Sidebar (224px) */}
-      <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col overflow-y-auto border-r border-zinc-200 bg-white md:flex">
+      <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex">
         <div className="flex h-14 items-center gap-2.5 border-b border-zinc-200 px-5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#1D4ED8] text-white">
-            <TrendingUp className="h-4 w-4" />
-          </div>
+          <div className="flex size-7 items-center justify-center rounded-lg bg-[#1D4ED8] text-white"><TrendingUp size={16} aria-hidden="true" /></div>
           <div>
-            <div className="text-sm font-bold tracking-tight text-zinc-900">MakeMoney</div>
-            <div className="text-[10px] font-medium text-zinc-400">A股 AI 投研工作台</div>
+            <div className="text-sm font-bold tracking-tight">MakeMoney</div>
+            <div className="text-xs text-zinc-600">个人持仓守护官</div>
           </div>
         </div>
-
-        <nav className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon
-            const active = activeTab === item.id
-            const count = item.id === 'monitor' ? unreadCount : item.id === 'trade-desk' ? pendingCount : 0
-            return (
-              <button
-                key={item.id}
-                onClick={() => navigate(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  active
-                    ? 'bg-blue-50 text-[#1D4ED8]'
-                    : 'text-zinc-600 hover:bg-slate-50 hover:text-zinc-900'
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-                  {item.label}
-                </span>
-                {count > 0 && (
-                  <span className="font-num rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                    <span className="sr-only">{item.id === 'monitor' ? '未读预警 ' : '待确认提案 '}</span>{count}
-                  </span>
-                )}
-              </button>
-            )
-          })}
+        <nav aria-label="工作台导航" className="space-y-1 p-3">
+          {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+            <button key={id} onClick={() => navigate({ tab: id })} aria-current={activeTab === id ? 'page' : undefined}
+              className={`flex min-h-11 w-full cursor-pointer items-center justify-between gap-1 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${activeTab === id ? 'bg-blue-50 text-[#1D4ED8]' : 'text-zinc-700 hover:bg-slate-50'}`}>
+              <span className="flex items-center gap-2.5"><Icon size={16} strokeWidth={1.5} className="shrink-0" aria-hidden="true" />{label}</span>
+              {id === 'monitor' && unreadCount > 0 && <span className="font-num rounded-full bg-amber-100 px-1.5 text-xs text-amber-950"><span className="sr-only">未读预警 </span>{unreadCount}</span>}
+            </button>
+          ))}
         </nav>
-
-        <div className="border-t border-zinc-200 p-4 text-xs text-zinc-500">
-          <div className="flex items-center justify-between">
-            <span>市场状态</span>
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-zinc-700">
-              {dashboard?.market_session?.label || 'A股'}
-            </span>
-          </div>
-          <div className="mt-2 flex items-center justify-between">
-            <span>DeepSeek</span>
-            <span
-              className={`inline-flex items-center gap-1 font-medium ${
-                dashboard?.llm_configured ? 'text-emerald-700' : 'text-amber-600'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  dashboard?.llm_configured ? 'bg-emerald-500' : 'bg-amber-500'
-                }`}
-              />
-              {dashboard?.llm_configured ? '已连接' : '规则预览'}
-            </span>
-          </div>
-        </div>
       </aside>
 
-      {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Utility Header */}
-        <header className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-zinc-200 bg-white/95 px-3 backdrop-blur sm:px-6">
-          <div className="flex items-center gap-2 md:hidden">
-            <span className="font-bold text-zinc-900">MakeMoney</span>
-            <select
-              value={activeTab}
-              onChange={(e) => navigate(e.target.value)}
-              aria-label="工作台导航"
-              className="max-w-[48vw] rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs"
-            >
-              {NAV_ITEMS.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.label}{n.id === 'monitor' && unreadCount > 0 ? `（${unreadCount} 未读）` : ''}
-                </option>
-              ))}
-            </select>
+        <header role="banner" className="sticky top-0 z-10 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-zinc-200 bg-white px-3 py-2 sm:px-5 md:flex md:h-14 md:gap-4 md:py-0">
+          <select value={activeTab} aria-label="工作台导航" onChange={event => navigate({ tab: event.target.value as WorkbenchTab })}
+            className="min-h-9 w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-[#1D4ED8] md:hidden">
+            {NAV_ITEMS.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select>
+          <span className="hidden min-w-0 truncate text-sm font-medium text-zinc-600 md:block">{selectedNav?.label}</span>
+          <div role="search" aria-label="A 股快查" className="col-span-2 row-start-2 min-w-0 md:ml-auto md:w-72">
+            <StockSearchSelect placeholder="快查 A 股代码或简称"
+              onSelect={stock => navigate({ tab: 'research-hub', researchSubTab: 'stock', symbol: stock.symbol })} />
           </div>
-          <div className="hidden text-xs text-zinc-500 md:block">
-            A 股行情：AKShare / BaoStock / 腾讯财经 · 模拟交易遵循 T+1 与硬风控规则
-          </div>
-          <div className="flex items-center gap-3 text-xs">
-            <span className="hidden rounded-md border border-zinc-200 bg-slate-50 px-2.5 py-1 text-zinc-600 min-[400px]:inline">
-              红涨绿跌 · 沪深A股
-            </span>
-          </div>
+          <button type="button" onClick={() => navigate({ tab: 'settings' })} title="查看宿主与实盘执行状态"
+            className={`col-start-2 row-start-1 flex max-w-[42vw] cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-xs md:max-w-none ${warning ? 'border-amber-200 bg-amber-50 text-amber-950' : 'border-zinc-200 bg-slate-50 text-zinc-700'}`}>
+            {execution?.is_halted ? <ShieldAlert size={14} className="shrink-0" aria-hidden="true" /> : <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${warning ? 'bg-amber-600' : 'bg-[#1D4ED8]'}`} />}
+            {heartbeatLabel}
+          </button>
         </header>
 
-        <main className="mx-auto w-full min-w-0 max-w-[1280px] flex-1 p-3 sm:p-5 md:p-6">
-          <div hidden={activeTab !== 'agent-team'}>
-            <AgentTeamPage active={activeTab === 'agent-team'} watchlistSymbols={watchlistSymbols} onOpenStock={openStock} onNavigate={navigate} onChanged={refreshDashboard} />
+        <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-3 sm:p-5 md:p-6">
+          {activeTab === 'guardian-home' && <GuardianHomePage key={accountId ?? 'default'} accounts={accounts} accountId={accountId} accountsError={accountsError}
+            execution={execution} onAccountChange={setAccountId} onNavigate={navigate} onRefreshAccounts={refreshAccounts}
+            onExecutionChanged={refreshStatus} onHostStatus={setMonitorHost} />}
+          {activeTab === 'monitor' && <MonitorPage key={monitorSubTab} initialTab={monitorSubTab} status={monitorStatus} monitorHost={monitorHost}
+            automationEnabled={monitorEnabled} onChanged={refreshStatus} onNavigate={navigate} />}
+          <div hidden={activeTab !== 'research-hub'}>
+            <ResearchHubPage active={activeTab === 'research-hub'} subTab={researchSubTab} symbol={symbol} accountId={accountId}
+              watchlist={watchlist} watchlistSymbols={watchlistSymbols} onNavigate={navigate} onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} />
           </div>
-          {activeTab === 'dashboard' && (
-            <DashboardPage
-              data={dashboard}
-              loading={loadingDash && !dashboard}
-              onRefresh={refreshDashboard}
-              onOpenStock={openStock}
-              onNavigate={navigate}
-            />
-          )}
-          {activeTab === 'monitor' && (
-            <MonitorPage key={monitorTab} initialTab={monitorTab} status={monitorStatus} automationEnabled={monitorEnabled} onChanged={() => {
-              void refreshMonitorStatus()
-              void refreshDashboard()
-            }} />
-          )}
-          {activeTab === 'stock-lab' && (
-            <StockLabPage
-              symbol={selectedSymbol}
-              watchlist={watchlist}
-              watchlistSymbols={watchlistSymbols}
-              account={dashboard?.account}
-              onSelectSymbol={setSelectedSymbol}
-              onChanged={refreshDashboard}
-              onMonitorChanged={refreshMonitorStatus}
-            />
-          )}
-          {activeTab === 'screener' && (
-            <ScreenerPage watchlistSymbols={watchlistSymbols} onOpenStock={openStock} onChanged={refreshDashboard} />
-          )}
-          {activeTab === 'strategy-lab' && <StrategyLabPage focus={strategyFocus} onOpenMonitor={() => {
-            setMonitorTab('strategies')
-            setActiveTab('monitor')
-          }} />}
-          {activeTab === 'trade-desk' && <TradeDeskPage onChanged={refreshDashboard} onOpenStock={openStock} onMonitorChanged={refreshMonitorStatus} />}
-          {activeTab === 'settings' && <SettingsPage onSaved={() => {
-            void refreshDashboard()
-            void refreshAutomation()
-          }} />}
+          {activeTab === 'trade-desk' && <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在打开账本…</p>}>
+            <TradeDeskPage key={tradeDeskSubTab} initialTab={tradeDeskSubTab} accountId={accountId} onNavigate={navigate} onChanged={refreshWatchlist} />
+          </Suspense>}
+          {activeTab === 'settings' && <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在打开设置…</p>}>
+            <SettingsPage onSaved={() => void refreshAutomation()} onExecutionChanged={refreshStatus} />
+          </Suspense>}
         </main>
       </div>
     </div>

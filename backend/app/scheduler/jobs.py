@@ -1,28 +1,32 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import unicodedata
 from datetime import UTC, datetime, time, timedelta
 from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import httpx
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.deepseek_engine import _build_client, _chat, analyze_stock_with_agents
 from app.core.database import SessionLocal
 from app.core.settings_store import get_runtime_settings
 from app.data.market_data import fetch_tencent_quotes, market_data, to_tencent_code
+from app.data.risk_evidence import scan_holdings
 from app.execution.broker import paper_broker
 from app.models.entities import (
+    AccountHolding,
     DailyAnalysisReport,
     DailyBriefing,
     DeployedStrategy,
+    GuardianAccount,
     MonitorAlert,
     Position,
     RealHolding,
@@ -30,15 +34,25 @@ from app.models.entities import (
     TradeProposal,
     WatchlistItem,
 )
+from app.portfolio.context import build_guardian_context, get_scoped_memories
 from app.quant.indicators import compute_indicators, summarize_latest_indicators
 from app.quant.risk import evaluate_trade_risk
 from app.quant.screener import refresh_recommendation_returns
+from app.scheduler.notifications import CHANNELS, deliver_notifications, enqueue_notification, post_webhook, public_source_url
 
 logger = logging.getLogger(__name__)
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 scheduler = BackgroundScheduler(timezone=SHANGHAI)
 deployed_strategy_scan_lock = Lock()
+_monitor_heartbeat: str | None = None
+_RISK_LABELS = {
+    "DISCLOSURE": "公告", "REDUCTION": "减持", "UNLOCK": "解禁", "FINANCIAL": "财务", "FUND_FLOW": "日频资金流",
+}
+
+
+def get_monitor_heartbeat() -> str | None:
+    return _monitor_heartbeat
 
 
 def send_webhook_notification(db: Session, title: str, content: str) -> bool:
@@ -47,24 +61,23 @@ def send_webhook_notification(db: Session, title: str, content: str) -> bool:
     if not url:
         return False
     wtype = cfg.get("webhook_type", "feishu")
-    try:
-        if wtype == "feishu":
-            payload = {
-                "msg_type": "text",
-                "content": {"text": f"【MakeMoney】{title}\n{content}"},
-            }
-        elif wtype == "wecom":
-            payload = {
-                "msgtype": "markdown",
-                "markdown": {"content": f"### {title}\n{content}"},
-            }
-        else:
-            payload = {"title": title, "content": content}
-        httpx.post(url, json=payload, timeout=10.0)
-        return True
-    except Exception as exc:
-        logger.warning("Webhook push failed: %s", exc)
+    if wtype == "feishu":
+        payload = {
+            "msg_type": "text",
+            "content": {"text": f"【MakeMoney】{title}\n{content}"},
+        }
+    elif wtype == "wecom":
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {"content": f"### {title}\n{content}"},
+        }
+    else:
+        payload = {"title": title, "content": content}
+    error = post_webhook(url, wtype, payload)
+    if error is not None:
+        logger.warning("Webhook push failed: %s", error)
         return False
+    return True
 
 
 def _finite_number(value: Any) -> float | None:
@@ -75,21 +88,46 @@ def _finite_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _briefing_summary(db: Session) -> dict[str, Any]:
+def _briefing_summary(db: Session, guardian: dict[str, Any] | None = None) -> dict[str, Any]:
     watchlist = list(db.scalars(select(WatchlistItem).order_by(WatchlistItem.id)))
-    holdings = list(db.scalars(select(RealHolding).order_by(RealHolding.id)))
-    pending = list(db.scalars(select(TradeProposal).where(
-        TradeProposal.status == "PENDING"
-    ).order_by(TradeProposal.id.desc())))
-    codes = sorted({to_tencent_code(row.symbol) for row in [*watchlist, *holdings]})
-    quotes = fetch_tencent_quotes(codes) if codes else {}
+    watchlist = [{"symbol": row.symbol, "name": row.name} for row in watchlist]
+    if guardian is None:
+        holdings = [
+            {key: getattr(row, key) for key in ("symbol", "name", "quantity", "avg_cost", "stop_loss_price")}
+            for row in db.scalars(select(RealHolding).order_by(RealHolding.id))
+        ]
+        pending = [
+            {
+                "id": row.id, "symbol": row.symbol, "name": row.name or row.symbol, "side": row.side,
+                "price": row.suggested_price, "quantity": row.suggested_quantity, "risk_level": row.risk_level,
+            }
+            for row in db.scalars(select(TradeProposal).where(
+                TradeProposal.status == "PENDING"
+            ).order_by(TradeProposal.id.desc()))
+        ]
+    else:
+        holdings = guardian["holdings"]
+        for holding in holdings:
+            holding["memories"] = get_scoped_memories(db, guardian["account"]["id"], holding["symbol"], limit=1)
+        pending = []
 
-    def quote_fields(row: RealHolding | WatchlistItem) -> dict[str, Any]:
-        quote = quotes.get(to_tencent_code(row.symbol), {})
+    def quote_code(row: dict[str, Any]) -> str:
+        return f"{row['exchange'].lower()}{row['symbol']}" if row.get("exchange") else to_tencent_code(row["symbol"])
+
+    codes = sorted({quote_code(row) for row in [*watchlist, *holdings]})
+    db.rollback()
+    try:
+        quotes = fetch_tencent_quotes(codes) if codes else {}
+    except Exception:
+        logger.warning("Briefing quotes are unavailable", exc_info=True)
+        quotes = {}
+
+    def quote_fields(row: dict[str, Any]) -> dict[str, Any]:
+        quote = quotes.get(quote_code(row), {})
         price = _finite_number(quote.get("price"))
         return {
-            "symbol": row.symbol,
-            "name": quote.get("name") or row.name or row.symbol,
+            "symbol": row["symbol"],
+            "name": quote.get("name") or row.get("name") or row["symbol"],
             "price": price if price is not None and price > 0 else None,
             "change_pct": _finite_number(quote.get("change_pct")),
         }
@@ -99,14 +137,18 @@ def _briefing_summary(db: Session) -> dict[str, Any]:
     for holding in holdings:
         fields = quote_fields(holding)
         price = fields["price"]
-        cost = holding.avg_cost
-        stop = holding.stop_loss_price
-        pnl = round((price - cost) * holding.quantity, 2) if price is not None else None
-        pnl_pct = round((price / cost - 1) * 100, 2) if price is not None and cost > 0 else None
-        holding_details.append({
-            **fields, "quantity": holding.quantity, "avg_cost": cost,
+        cost = _finite_number(holding.get("avg_cost"))
+        stop = _finite_number(holding.get("stop_loss_price"))
+        quantity = holding["quantity"]
+        pnl = round((price - cost) * quantity, 2) if price is not None and cost is not None and quantity is not None else None
+        pnl_pct = round((price / cost - 1) * 100, 2) if price is not None and cost is not None and cost > 0 else None
+        detail = {
+            **fields, "quantity": quantity, "avg_cost": cost,
             "stop_loss_price": stop, "unrealized_pnl": pnl, "unrealized_pnl_pct": pnl_pct,
-        })
+        }
+        if guardian is not None:
+            detail.update(exchange=holding["exchange"], risk=holding["risk"], journal_memories=holding["memories"])
+        holding_details.append(detail)
         if price is not None and stop and price <= stop * 1.03:
             stop_loss_alerts.append({
                 **fields, "stop_loss_price": stop,
@@ -114,29 +156,69 @@ def _briefing_summary(db: Session) -> dict[str, Any]:
                 "status": "TRIGGERED" if price <= stop else "NEAR",
             })
 
+    try:
+        indices = market_data.get_major_indices()
+    except Exception:
+        logger.warning("Briefing indices are unavailable", exc_info=True)
+        indices = []
+    try:
+        radar = market_data.get_market_radar()
+    except Exception:
+        logger.warning("Briefing radar is unavailable", exc_info=True)
+        radar = {}
     indices = [
         {
             **row,
             **{key: _finite_number(row.get(key)) for key in ("price", "change", "change_pct", "volume")},
         }
-        for row in market_data.get_major_indices()
+        for row in indices
     ]
     valued_pnl = [row["unrealized_pnl"] for row in holding_details if row["unrealized_pnl"] is not None]
-    return {
+    summary = {
         "indices": indices,
-        "radar": market_data.get_market_radar(),
+        "radar": radar,
         "watchlist": [quote_fields(row) for row in watchlist],
         "real_holdings": holding_details,
         "unrealized_pnl": round(sum(valued_pnl), 2) if valued_pnl else None,
         "stop_loss_alerts": stop_loss_alerts,
-        "pending_proposals": [
-            {
-                "id": row.id, "symbol": row.symbol, "name": row.name or row.symbol, "side": row.side,
-                "price": row.suggested_price, "quantity": row.suggested_quantity, "risk_level": row.risk_level,
-            }
-            for row in pending
-        ],
+        "pending_proposals": pending,
     }
+    if guardian is not None:
+        summary["account_id"] = guardian["account"]["id"]
+        summary["evidence_refs"] = guardian["evidence_refs"]
+        summary["risk_coverage"] = {
+            domain: {
+                "complete_holdings": sum(
+                    item["domain"] == domain and item["status"] == "OK" and item["completeness"] == "COMPLETE"
+                    for holding in holding_details for item in holding["risk"]
+                ),
+                "total_holdings": len(holding_details),
+            }
+            for domain in _RISK_LABELS
+        }
+    return summary
+
+
+def _risk_lines(summary: dict[str, Any]) -> list[str]:
+    lines = []
+    for domain, coverage in summary["risk_coverage"].items():
+        lines.append(f"{_RISK_LABELS[domain]}（{domain}） · 完整覆盖 {coverage['complete_holdings']}/{coverage['total_holdings']} 只持仓")
+    for holding in summary["real_holdings"]:
+        symbol = holding["symbol"]
+        for risk in holding["risk"]:
+            line = f"{symbol} · {_RISK_LABELS[risk['domain']]} · **{risk['status']} / {risk['completeness']}** · {risk['verdict']}"
+            line += f" · 窗口 {risk['window_start']} 至 {risk['window_end']}"
+            if risk["as_of"]:
+                line += f" · 数据截至 {risk['as_of']}"
+            if risk["fetch_id"] is not None:
+                line += f" · 抓取证据 #{risk['fetch_id']}"
+            links = list(dict.fromkeys(
+                url for event in risk["events"] if (url := public_source_url(event.get("source_url", "")))
+            ))
+            if links:
+                line += " · " + " ".join(f"[证据链接 {index}]({url})" for index, url in enumerate(links, 1))
+            lines.append(line)
+    return lines
 
 
 def _briefing_markdown(title: str, kind: str, summary: dict[str, Any]) -> str:
@@ -149,14 +231,14 @@ def _briefing_markdown(title: str, kind: str, summary: dict[str, Any]) -> str:
         return f"{label} {price:,.2f}" + (f"（{change:+.2f}%）" if change is not None else "")
 
     radar = summary["radar"]
-    sentiment = f"{radar['sentiment_label']}（{radar['sentiment_score']} / 100）"
+    sentiment = f"{radar['sentiment_label']}（{radar['sentiment_score']} / 100）" if radar else "市场情绪数据暂缺"
     if radar.get("source") == "tencent_core_fallback":
         sentiment += " · 腾讯核心样本"
     breadth = (
         f"上涨 {radar['advancing']} 家，下跌 {radar['declining']} 家，"
         f"涨停 {radar['limit_up']} 家，跌停 {radar['limit_down']} 家"
-    )
-    if all(row["name"] == "行情暂不可用" for row in radar["top_sectors"]):
+    ) if radar else "股票涨跌及板块行情暂缺"
+    if all(row["name"] == "行情暂不可用" for row in radar.get("top_sectors", [])):
         breadth = "股票涨跌及板块行情暂缺"
         if not summary["indices"]:
             sentiment = "市场情绪数据暂缺"
@@ -173,7 +255,7 @@ def _briefing_markdown(title: str, kind: str, summary: dict[str, Any]) -> str:
     ]
     for key, label in (("top_sectors", "领涨"), ("bottom_sectors", "领跌")):
         sectors = "、".join(
-            f"{row['name']} {row['change_pct']:+.2f}%" for row in radar[key][:3]
+            f"{row['name']} {row['change_pct']:+.2f}%" for row in radar.get(key, [])[:3]
             if row["name"] != "行情暂不可用"
         )
         if sectors:
@@ -185,30 +267,95 @@ def _briefing_markdown(title: str, kind: str, summary: dict[str, Any]) -> str:
     for row in summary["real_holdings"]:
         pnl = row["unrealized_pnl"]
         detail = f" · 浮动盈亏 {pnl:+,.2f} 元" if pnl is not None else ""
-        holdings.append(f"{quote_line(row)} · {row['quantity']} 股{detail}")
+        quantity = f"{row['quantity']} 股" if row["quantity"] is not None else "股数待核对"
+        holdings.append(f"{quote_line(row)} · {quantity}{detail}")
+        for memory in row.get("journal_memories", []):
+            holdings.append(f"{row['symbol']} · 纪律记忆 #{memory['id']}《{memory['title']}》")
     for row in summary["stop_loss_alerts"]:
         status = "触及止损" if row["status"] == "TRIGGERED" else "接近止损"
         holdings.append(f"**{status}** · {row['name']}（{row['symbol']}） · 止损价 ¥{row['stop_loss_price']:,.2f}")
     if not holdings:
         holdings.append("暂无实盘持仓")
 
-    introduction = "开盘前检查自选股、持仓和待确认事项。" if kind == "MORNING" else "收盘后回顾市场表现、持仓和待确认事项。"
+    if "account_id" in summary:
+        sections[-1] = ("持仓风险与证据覆盖", _risk_lines(summary))
+        introduction = "开盘前核对持仓风险证据。" if kind == "MORNING" else "收盘后复核持仓风险证据。"
+    else:
+        introduction = "开盘前检查自选股、持仓和待确认事项。" if kind == "MORNING" else "收盘后回顾市场表现、持仓和待确认事项。"
     lines = [f"# {title}", "", introduction]
     for heading, bullets in sections:
         lines.extend(["", f"## {heading}", "", *(f"- {bullet}" for bullet in bullets)])
     return "\n".join(lines)
 
 
-def generate_daily_briefing(db: Session, kind: str) -> DailyBriefing:
+def _enqueue_briefing(
+    db: Session, briefing: DailyBriefing, summary: dict[str, Any], cfg: dict[str, Any], now: datetime,
+) -> None:
+    channel = cfg.get("webhook_type", "feishu")
+    if channel not in CHANNELS or not (cfg.get("webhook_url") or "").strip():
+        return
+    account_id = summary["account_id"]
+    facts = [f"简报时间 · {now.isoformat(timespec='minutes')}"]
+    source_urls = []
+    for holding in summary["real_holdings"]:
+        quantity = f"{holding['quantity']} 股" if holding["quantity"] is not None else "股数待核对"
+        facts.append(f"{holding['name']}（{holding['symbol']}） · 持仓影响范围 {quantity}")
+        for risk in holding["risk"]:
+            state = f"{risk['status']} / {risk['completeness']}"
+            date = f" · 截至 {risk['as_of']}" if risk["as_of"] else ""
+            facts.append(f"{_RISK_LABELS[risk['domain']]} · {state}{date} · {risk['verdict']}")
+            source_urls.extend(event.get("source_url", "") for event in risk["events"])
+    enqueue_notification(
+        db,
+        event_key=f"BRIEFING:{account_id}:{briefing.trade_date}:{briefing.kind}",
+        account_id=account_id, trade_date=briefing.trade_date, channel=channel,
+        title=briefing.title, facts=facts, source_urls=source_urls, now=now,
+    )
+
+
+def latest_guardian_briefing(
+    db: Session, account_id: int, *, kind: str | None = None, trade_date: str | None = None,
+) -> DailyBriefing | None:
+    query = select(DailyBriefing).where(func.json_extract(DailyBriefing.summary_json, "$.account_id") == account_id)
+    if kind is not None:
+        query = query.where(DailyBriefing.kind == kind)
+    if trade_date is not None:
+        query = query.where(DailyBriefing.trade_date == trade_date)
+    return db.scalar(query.order_by(DailyBriefing.trade_date.desc(), DailyBriefing.id.desc()).limit(1))
+
+
+def generate_daily_briefing(db: Session, kind: str, *, account_id: int | None = None) -> DailyBriefing:
     if kind not in ("MORNING", "EVENING"):
         raise ValueError(f"不支持的简报类型: {kind}")
 
-    trade_date = datetime.now(SHANGHAI).date().isoformat()
+    now = datetime.now(SHANGHAI)
+    trade_date = now.date().isoformat()
     period = "盘前早报" if kind == "MORNING" else "盘后晚报"
     title = f"A股{period} · {trade_date}"
-    summary = _briefing_summary(db)
+    guardian = build_guardian_context(db, account_id)
+    if guardian["account"] is None:
+        if account_id is not None:
+            raise ValueError("守护账户不存在")
+        guardian = None
+    summary = _briefing_summary(db, guardian)
     content = _briefing_markdown(title, kind, summary)
     cfg = get_runtime_settings(db)
+    db.rollback()
+    if guardian is not None:
+        # Lock only after market data reads; concurrent reruns share the briefing and outbox key.
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        briefing = latest_guardian_briefing(db, summary["account_id"], kind=kind, trade_date=trade_date)
+        if briefing is None:
+            briefing = DailyBriefing(kind=kind, trade_date=trade_date, title=title)
+            db.add(briefing)
+        briefing.content = content
+        briefing.summary_json = json.dumps(summary, ensure_ascii=False, allow_nan=False)
+        _enqueue_briefing(db, briefing, summary, cfg, now)
+        db.commit()
+        db.refresh(briefing)
+        return briefing
+
+    # A pre-guardian database still has the historical briefing contract.
     try:
         client = _build_client(cfg)
         if client:
@@ -524,15 +671,120 @@ def _scheduled_job_wrapper() -> None:
 def _monitor_job_wrapper() -> None:
     from app.scheduler.monitor import scan_monitor_rules
 
+    global _monitor_heartbeat
+    _monitor_heartbeat = datetime.now(UTC).isoformat()
     with SessionLocal() as db:
+        coverage_gap = False
         if get_runtime_settings(db)["monitor_enabled"]:
-            scan_monitor_rules(db)
+            result = scan_monitor_rules(db)
+            coverage_gap = result.get("conditions", {}).get("coverage_gap") is True
+        _reconcile_active_bridges(db)
+        if coverage_gap:
+            logger.warning("Intraday monitor detected a trading-session coverage gap")
+            try:
+                _refresh_guardian_risk(db, domains=("DISCLOSURE", "REDUCTION"))
+            except Exception:
+                db.rollback()
+                logger.exception("Guardian risk refresh failed after monitor coverage gap")
+
+
+def _reconcile_active_bridges(db: Session) -> None:
+    from app.execution.order_service import get_bridge, sync_live_account
+
+    accounts = db.scalars(select(GuardianAccount).where(GuardianAccount.mode.in_({"QMT_SIM", "QMT_LIVE"})))
+    bindings = [(account.id, bridge) for account in accounts if (bridge := get_bridge(account)) is not None]
+    db.rollback()
+    for account_id, bridge in bindings:
+        try:
+            sync_live_account(db, account_id, bridge)
+        except Exception:
+            db.rollback()
+            logger.exception("Broker reconciliation failed for account %s", account_id)
+
+
+def _refresh_guardian_risk(db: Session, *, domains: tuple[str, ...], now: datetime | None = None) -> None:
+    cfg = get_runtime_settings(db)
+    tracked = (
+        GuardianAccount.mode != "PAPER", (AccountHolding.quantity > 0) | AccountHolding.quantity.is_(None),
+    )
+    instruments = db.execute(select(AccountHolding.exchange, AccountHolding.symbol).distinct()
+                             .join(GuardianAccount).where(*tracked)).all()
+    db.rollback()
+    if not instruments:
+        return
+    channel = cfg.get("webhook_type", "feishu")
+    actionable = channel in CHANNELS and bool((cfg.get("webhook_url") or "").strip())
+
+    def enqueue_actions(db: Session, risk: dict[str, Any]) -> None:
+        if risk["domain"] != "DISCLOSURE" or risk["status"] not in {"OK", "PARTIAL"}:
+            return
+        fetched_at = datetime.fromisoformat(risk["fetched_at"])
+        trade_date = fetched_at.astimezone(SHANGHAI).date().isoformat()
+        events = [
+            (event, url) for event in risk["events"]
+            if event["event_date"] == trade_date and event["details"].get("risk_signal") is True
+            and (url := public_source_url(event.get("source_url", "")))
+        ]
+        if not events:
+            return
+        # The account/quantity may have changed while fetching the public announcement.
+        holdings = db.execute(select(AccountHolding.account_id, AccountHolding.quantity).join(GuardianAccount).where(
+            *tracked, AccountHolding.exchange == risk["exchange"], AccountHolding.symbol == risk["symbol"],
+        )).all()
+        for event, source_url in events:
+            title_key = "".join(unicodedata.normalize("NFKC", event["title"]).casefold().split())
+            identity = f"{risk['exchange']}:{risk['symbol']}:{trade_date}:{title_key}"
+            event_hash = hashlib.sha256(identity.encode()).hexdigest()
+            for account_id, quantity in holdings:
+                impact = f"{quantity} 股" if quantity is not None else "股数待核对"
+                enqueue_notification(
+                    db, event_key=f"DISCLOSURE:{account_id}:{event_hash}",
+                    event_id=event["id"], account_id=account_id, trade_date=trade_date, channel=channel,
+                    title=f"持仓公告提醒 · {risk['symbol']}",
+                    facts=[f"标的 · {risk['symbol']}.{risk['exchange']}", f"触发事实 · {event['title']}",
+                           f"数据时间 · {event['details'].get('published_at') or event['event_date']}",
+                           f"持仓影响范围 · {impact}"],
+                    source_urls=[source_url], now=fetched_at,
+                )
+
+    scan_holdings(db, instruments, domains=domains, now=now, reuse_recent=True,
+                  on_persisted=enqueue_actions if actionable else None)
+
+
+def _risk_job_wrapper() -> None:
+    now = datetime.now(SHANGHAI)
+    if now.weekday() < 5 and 8 <= now.hour < 22:
+        with SessionLocal() as db:
+            if get_runtime_settings(db)["monitor_enabled"]:
+                _refresh_guardian_risk(db, domains=("DISCLOSURE", "REDUCTION"))
+
+
+def _outbox_job_wrapper() -> None:
+    with SessionLocal() as db:
+        cfg = get_runtime_settings(db)
+        db.rollback()
+        deliver_notifications(db, channel=cfg.get("webhook_type", "feishu"), url=(cfg.get("webhook_url") or "").strip())
 
 
 def _briefing_job_wrapper(kind: str) -> None:
     with SessionLocal() as db:
         if get_runtime_settings(db)["briefing_enabled"]:
-            generate_daily_briefing(db, kind)
+            account_ids = list(db.scalars(select(GuardianAccount.id).where(
+                GuardianAccount.mode != "PAPER",
+            ).order_by(GuardianAccount.id)))
+            if not account_ids:
+                generate_daily_briefing(db, kind)
+                return
+            domains = tuple(_RISK_LABELS) if kind == "EVENING" else tuple(
+                domain for domain in _RISK_LABELS if domain != "FUND_FLOW"
+            )
+            try:
+                _refresh_guardian_risk(db, domains=domains)
+            except Exception:
+                db.rollback()
+                logger.exception("Guardian risk refresh failed before briefing")
+            for account_id in account_ids:
+                generate_daily_briefing(db, kind, account_id=account_id)
 
 
 def start_scheduler() -> None:
@@ -571,6 +823,14 @@ def start_scheduler() -> None:
                 max_instances=1,
                 coalesce=True,
             )
+        scheduler.add_job(
+            _risk_job_wrapper, trigger="interval", minutes=5, id="guardian_risk_disclosures",
+            replace_existing=True, max_instances=1, coalesce=True,
+        )
+        scheduler.add_job(
+            _outbox_job_wrapper, trigger="interval", seconds=15, id="notification_outbox",
+            replace_existing=True, max_instances=1, coalesce=True,
+        )
         scheduler.start()
         logger.info(
             "APScheduler started (weekdays 08:45/15:40 briefings, 15:35 analysis Asia/Shanghai, monitor every %ss).",

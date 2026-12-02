@@ -28,3 +28,38 @@
 .ashare-flat {
   color: #71717A;
 }
+
+@media (width < 640px) {
+  .guardian-table,
+  .guardian-table tbody,
+  .guardian-table tr {
+    display: block;
+  }
+
+  .guardian-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .guardian-table td {
+    display: block;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .guardian-table td[data-label]::before {
+    display: block;
+    margin-bottom: 0.25rem;
+    color: #52525B;
+    font-family: var(--font-sans);
+    content: attr(data-label);
+  }
+
+  .guardian-table .guardian-edit td {
+    padding: 0;
+  }
+}
