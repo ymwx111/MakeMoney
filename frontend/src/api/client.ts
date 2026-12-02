@@ -133,6 +133,38 @@ export interface KlineBar {
   ma60: number
 }
 
+export interface QuickStock {
+  symbol: string
+  name: string
+}
+
+export interface QuickStockQuote {
+  price: number
+  change_pct?: number | null
+  open?: number | null
+  previous_close?: number | null
+  high?: number | null
+  low?: number | null
+  turnover_rate?: number | null
+  amount?: number | null
+  pe_ttm?: number | null
+  pb?: number | null
+  mv_billion?: number | null
+  as_of: string
+}
+
+export interface QuickStockProfileData extends QuickStock {
+  exchange: string
+  board: string
+  industry: string | null
+  listing_date: string | null
+  profile_source: string
+  profile_checked_at: string | null
+  quote: QuickStockQuote | null
+  quote_source: string | null
+  quote_cached: boolean
+}
+
 export interface StockOverview {
   symbol: string
   name: string
@@ -220,11 +252,23 @@ export interface ChartContext {
 
 export interface TeamChatOptions {
   workspace?: boolean
+  focus_symbol?: string
+  focus_days?: number
+  focus_range?: { start_date: string; end_date: string }
   account_id?: number
   artifact_id?: number
   chart_context?: ChartContext
   run_spec?: Record<string, unknown>
   client_request_id?: string
+}
+
+export interface QuickStockChart {
+  symbol: string
+  bars: { date: string; open: number; high: number; low: number; close: number; volume: number;
+    ma5?: number | null; ma20?: number | null; ma60?: number | null; pct_chg?: number | null }[]
+  metadata: { source: string; actual_start: string | null; actual_end: string | null; as_of: string;
+    adjustment: string; volume_unit: string; stale: boolean }
+  missing: string[]
 }
 
 export type ExecutionMode = 'NOTIFY_ONLY' | 'PAPER_AUTO'
@@ -945,6 +989,10 @@ export const api = {
     request<TeamSessionDetail>(`/api/team/sessions/${id}`, { signal }),
   streamTeamChat,
 
+  lookupStocks: (q: string, signal?: AbortSignal) =>
+    request<{ items: QuickStock[]; partial: boolean }>(`/api/stocks/lookup${query({ q })}`, { signal }),
+  getQuickStockProfile: (symbol: string, signal?: AbortSignal) =>
+    request<QuickStockProfileData>(`/api/stocks/${encodeURIComponent(symbol)}/profile`, { signal }),
   searchStocks: (q: string, signal?: AbortSignal) =>
     request<{ items: any[] }>(`/api/stocks/search${query({ q })}`, { signal }),
   getWatchlist: (signal?: AbortSignal) => request<{ items: WatchlistItem[] }>('/api/watchlist', { signal }),
@@ -953,8 +1001,10 @@ export const api = {
   removeWatchlist: (symbol: string) =>
     request<any>(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: 'DELETE' }),
 
-  getStockOverview: (symbol: string, days = 180) =>
-    request<StockOverview>(`/api/stocks/${encodeURIComponent(symbol)}/overview?days=${days}`),
+  getStockOverview: (symbol: string, days = 180, signal?: AbortSignal) =>
+    request<StockOverview>(`/api/stocks/${encodeURIComponent(symbol)}/overview?days=${days}`, { signal }),
+  getQuickStockChart: (symbol: string, days = 60, signal?: AbortSignal) =>
+    request<QuickStockChart>(`/api/stocks/${encodeURIComponent(symbol)}/chart${query({ days })}`, { signal }),
   analyzeStock: (symbol: string, createProposal = true) =>
     request<{ report: AnalysisReport; proposal: TradeProposal | null }>(
       `/api/stocks/${encodeURIComponent(symbol)}/analyze`,

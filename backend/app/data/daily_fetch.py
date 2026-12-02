@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, TimeoutError
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from threading import Lock, Thread
@@ -18,14 +18,19 @@ _fetches = {}
 FETCH_TIMEOUT = 18
 
 
-def _cached(symbol, start, end):
+def _cached(symbol, start, end, *, recent_complete=False):
     # One provider vintage per run. Combining vintages can change qfq ratios.
     best = None
-    for pattern in (f"kline_v2_{symbol}_*.json", f"kline_{symbol}_*.json"):
+    patterns = [f"kline_v2_{symbol}_*.json"]
+    if not recent_complete:
+        patterns.append(f"kline_{symbol}_*.json")
+    for pattern in patterns:
         for path in CACHE_DIR.glob(pattern):
             try:
                 parts = path.stem.removesuffix("_closed").split("_")
                 if parts[-1] < start.replace("-", "") or parts[-2] > end.replace("-", ""):
+                    continue
+                if recent_complete and (parts[-2] > start.replace("-", "") or parts[-1] < end.replace("-", "")):
                     continue
                 item = json.loads(path.read_text(encoding="utf-8"))
                 raw = item["rows"] if isinstance(item, dict) else item
@@ -41,9 +46,14 @@ def _cached(symbol, start, end):
                 fetched_at = datetime.fromisoformat(meta["as_of"])
                 if fetched_at.tzinfo:
                     fetched_at = fetched_at.astimezone(ZoneInfo("Asia/Shanghai"))
+                if recent_complete and (not fetched_at.tzinfo or not timedelta(0) <=
+                        datetime.now(timezone.utc) - fetched_at <= timedelta(hours=12)):
+                    continue
                 if fetched_at.hour < 15 and not path.stem.endswith("_closed"):
                     rows = [r for r in rows if r["date"] < fetched_at.date().isoformat()]
                 if not rows:
+                    continue
+                if recent_complete and max(r["date"] for r in rows) != end:
                     continue
                 rank = (len(rows), isinstance(item, dict), max(r["date"] for r in rows), timestamp)
                 if best is None or rank > best[0]:
@@ -53,7 +63,8 @@ def _cached(symbol, start, end):
     if best:
         frame = pd.DataFrame(best[1])
         frame.attrs.update(best[2])
-        frame.attrs["retrieval_note"] = "在线取数未完成，使用单次本地缓存。数据截至时间与供应商按该缓存记录。"
+        if not recent_complete:
+            frame.attrs["retrieval_note"] = "在线取数未完成，使用单次本地缓存。数据截至时间与供应商按该缓存记录。"
         return frame
     frame = pd.DataFrame()
     frame.attrs["retrieval_note"] = "在线行情源未返回有效日线，本地没有覆盖该区间的缓存。"
@@ -72,6 +83,9 @@ def _run(key, future):
 
 
 def fetch_daily(symbol, start, end):
+    recent = _cached(symbol, start, end, recent_complete=True)
+    if not recent.empty:
+        return recent
     key = (symbol, start, end)
     with _lock:
         future = _fetches.get(key)

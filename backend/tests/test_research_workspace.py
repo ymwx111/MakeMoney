@@ -84,6 +84,55 @@ class ResearchWorkspaceTests(unittest.TestCase):
         chart = plan_research("看贵州茅台 2024 年 1 月 1 日到 6 月 30 日的日K，加20日均线")
         self.assertEqual(chart["spec"]["end_date"], "2024-06-30")
 
+    def test_direct_lookup_sets_scope_without_reusing_another_stocks_chart(self):
+        first = frozen_data()
+        second = frozen_data("000001")
+        with patch("app.quant.daily_research.load_snapshot", side_effect=[first, second]) as fetch:
+            self.artifact("茅台 2024-03-01 到 2024-03-05 的日K")
+            data = self.artifact("它这段走势怎么样", focus_symbol="000001", focus_days=20,
+                                 focus_range={"start_date": "2024-04-01", "end_date": "2024-04-19"})["payload"]
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(data["spec"]["symbol"], "000001")
+        self.assertEqual((data["metadata"]["actual_start"], data["metadata"]["actual_end"]),
+                         ("2024-04-01", "2024-04-19"))
+        compare = plan_research("和五粮液比一比", focus_symbol="000001", focus_range={"recent_bars": 20})
+        self.assertEqual((compare["symbols"], compare["range"]), (["000001", "000858"], {"recent_bars": 20}))
+        override = plan_research("看五粮液最近5天的走势", focus_symbol="000001", focus_range={"recent_bars": 20})
+        self.assertEqual((override["spec"]["symbol"], override["spec"]["recent_bars"]), ("000858", 5))
+        shorter = plan_research("这只股票最近20个交易日走势怎么样？", focus_symbol="000001",
+                                focus_range={"start_date": "2024-01-01", "end_date": "2024-06-30"})
+        self.assertEqual(shorter["spec"]["recent_bars"], 20)
+        self.assertNotIn("start_date", shorter["spec"])
+        self.assertEqual(plan_research("今天市场有哪些变化？", focus_symbol="000001")["action"], "market")
+
+    def test_direct_lookup_profile_keeps_facts_and_unknowns(self):
+        profile = {"name": "测试银行", "exchange": "深交所", "board": "主板", "industry": "银行",
+                   "listing_date": None, "profile_source": "测试目录"}
+        with patch("app.data.stock_lookup.stock_profile", return_value=profile) as fetch:
+            data = self.artifact("它属于哪个行业？", focus_symbol="000001")["payload"]
+        fetch.assert_called_once_with("000001")
+        self.assertEqual(data["example"][0]["所属行业"], "银行")
+        self.assertEqual(data["missing"], ["上市日期"])
+        invalid = self.client.post(f"{self.base}/chat", json={"workspace": True, "message": "看走势",
+                                   "focus_symbol": "000001", "focus_range": {"start_date": "2025-01-01",
+                                   "end_date": "2024-01-01"}})
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_direct_chart_returns_public_daily_data_without_creating_a_chat_turn(self):
+        from app.api.stock_chart import stock_chart_router
+
+        self.client.app.include_router(stock_chart_router)
+        with patch("app.quant.daily_research.load_snapshot", return_value=frozen_data()):
+            response = self.client.get("/api/stocks/600519/chart?days=20")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(len(data["bars"]), 20)
+        self.assertIsNotNone(data["bars"][0]["ma20"])
+        self.assertEqual(data["metadata"]["source"], "固定测试行情")
+        self.assertEqual(data["bars"][-1]["date"], data["metadata"]["actual_end"])
+        self.assertEqual(self.client.get(self.base).json()["messages"], [])
+        self.assertEqual(self.client.get("/api/stocks/600519/chart?days=0").status_code, 422)
+
     def test_chart_to_signal_to_simulation_to_comparison_uses_same_snapshot(self):
         fixture = frozen_data()
         with patch("app.quant.daily_research.load_snapshot", return_value=fixture) as fetch:

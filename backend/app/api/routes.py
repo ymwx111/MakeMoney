@@ -33,6 +33,7 @@ from app.data.market_data import (
     normalize_symbol,
 )
 from app.execution.broker import paper_broker
+from app.data.stock_lookup import lookup_stocks, stock_profile
 from app.models.entities import (
     AccountState,
     BacktestRun,
@@ -363,6 +364,20 @@ def trigger_daily_analysis(db: Session = Depends(get_db)) -> dict[str, Any]:
 @router.get("/stocks/search")
 def search_stocks(q: str = Query(default=""), limit: int = Query(default=15, le=50)) -> dict[str, Any]:
     return {"items": market_data.search_stocks(q, limit=limit)}
+
+
+@router.get("/stocks/lookup")
+def quick_stock_lookup(q: str = Query(default="", max_length=64),
+                      limit: int = Query(default=10, ge=1, le=20)) -> dict:
+    return lookup_stocks(q, limit)
+
+
+@router.get("/stocks/{symbol}/profile")
+def quick_stock_profile(symbol: str) -> dict:
+    profile = stock_profile(symbol)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="暂未取得该证券的资料")
+    return profile
 
 
 @router.get("/watchlist")

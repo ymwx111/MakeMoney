@@ -103,13 +103,14 @@ def _safe_float(val: str | None) -> float | None:
     if val is None or val == "":
         return None
     try:
-        return float(val)
+        number = float(val)
+        return number if math.isfinite(number) else None
     except Exception:
         return None
 
 
 def fetch_tencent_quotes(
-    tencent_codes: list[str], *, timeout: float = 6.0
+    tencent_codes: list[str], *, timeout: float = 6.0, preserve_missing: bool = False
 ) -> dict[str, dict[str, Any]]:
     """Fast, reliable, free real-time A-share & index quotes via Tencent Finance."""
     if not tencent_codes:
@@ -148,6 +149,10 @@ def fetch_tencent_quotes(
                 quote = {
                     "symbol": sym,
                     "name": parts[1].strip(),
+                    "open": _safe_float(parts[5]),
+                    "previous_close": _safe_float(parts[4]),
+                    "high": _safe_float(parts[33]),
+                    "low": _safe_float(parts[34]),
                     "price": round(price, 2),
                     "change": round(change, 2),
                     "change_pct": round(change_pct, 2),
@@ -160,6 +165,14 @@ def fetch_tencent_quotes(
                     "amount": amount_wan * 1e4,
                     "volume_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
                 }
+                if preserve_missing:
+                    for field, index in (("change_pct", 32), ("amount", 37), ("volume", 36),
+                                         ("change", 31), ("total_mv", 45)):
+                        if _safe_float(parts[index]) is None:
+                            quote[field] = None
+                    for field in ("open", "previous_close", "high", "low"):
+                        if quote[field] is not None and quote[field] <= 0:
+                            quote[field] = None
                 try:
                     quote["as_of"] = datetime.strptime(parts[30], "%Y%m%d%H%M%S").replace(
                         tzinfo=_SHANGHAI

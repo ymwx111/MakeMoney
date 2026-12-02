@@ -373,6 +373,23 @@ def execute_research(bind, text: str, plan: dict, prior: dict | None, account_id
         return result("market", "A 股市场宽度", data["summary"], **data["data"])
     if action == "events":
         return _news(plan)
+    if action == "stock_profile":
+        from app.data.stock_lookup import stock_profile
+
+        symbol = plan["symbol"]
+        profile = stock_profile(symbol)
+        if not profile:
+            return missing({"summary": f"暂未读取到 {symbol} 的证券资料。", "spec": {"symbol": symbol}})
+        fields = {"代码": symbol, "名称": profile["name"], "交易所": profile["exchange"], "板块": profile["board"],
+                  "所属行业": profile.get("industry"), "上市日期": profile.get("listing_date")}
+        summary = f"{profile['name']}（{symbol}）在{profile['exchange']}{profile['board']}交易。"
+        if fields["所属行业"]:
+            summary += f"资料所列行业为{fields['所属行业']}。"
+        if fields["上市日期"]:
+            summary += f"上市日期为 {fields['上市日期']}。"
+        return result("explanation", f"{profile['name']} · 证券资料", summary, example=[fields],
+                      metadata={"source": profile["profile_source"], "as_of": profile.get("profile_checked_at")},
+                      missing=[key for key, value in fields.items() if not value], spec={"symbol": symbol})
     if action == "valuation":
         return _valuation(plan)
     if action == "financials":

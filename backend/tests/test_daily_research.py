@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -224,6 +224,20 @@ class DailyResearchTests(unittest.TestCase):
             b = MarketDataService().get_daily_kline("600519", DAYS[0], DAYS[START])
         self.assertEqual(a.attrs, b.attrs)
         self.assertEqual(b.attrs["volume_unit"], "股")
+
+    def test_recent_covering_cache_avoids_provider_but_partial_range_still_fetches(self):
+        rows = fixture()["bars"][:3]
+        meta = {"as_of": datetime.now(timezone.utc).isoformat(), "source": "BaoStock",
+                "volume_unit": "股", "adjustment": "qfq"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daily_fetch, "CACHE_DIR", Path(tmp)), \
+             patch.object(daily_fetch.market_data, "get_daily_kline", return_value=pd.DataFrame(rows)) as fetch:
+            path = Path(tmp, "kline_v2_600519_20240101_20240401.json")
+            path.write_text(json.dumps({"rows": rows, "metadata": meta}), encoding="utf-8")
+            frame = daily_fetch.fetch_daily("600519", DAYS[0], rows[-1]["date"])
+            fetch.assert_not_called()
+            self.assertEqual(frame.attrs, meta)
+            daily_fetch.fetch_daily("600519", DAYS[0], DAYS[-1])
+            fetch.assert_called_once()
 
     def test_provider_timeout_recovers_one_cache_with_original_asof(self):
         release = Event()

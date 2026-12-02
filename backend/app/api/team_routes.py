@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, FiniteFloat, StringConstraints
+from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_validator
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.settings_store import get_runtime_settings
 from app.models.entities import DEFAULT_TEAM_SESSION_TITLE, TeamArtifact, TeamMessage, TeamSession
+from app.quant.daily_rules import AShareCode
 from app.team.orchestrator import (
     TEAM_ROSTER,
     serialize_artifact,
@@ -30,9 +32,23 @@ class TeamSessionCreate(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
 
 
+class FocusRange(BaseModel):
+    start_date: date
+    end_date: date
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.end_date < self.start_date:
+            raise ValueError("起始日期须早于或等于截止日期")
+        return self
+
+
 class TeamChatRequest(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
     workspace: bool = False
+    focus_symbol: AShareCode | None = None
+    focus_days: int | None = Field(default=None, ge=1, le=250)
+    focus_range: FocusRange | None = None
     account_id: int | None = Field(default=None, gt=0)
     artifact_id: int | None = Field(default=None, gt=0)
     run_spec: dict[str, Any] | None = None
@@ -115,6 +131,8 @@ def chat(session_id: int, req: TeamChatRequest, db: Session = Depends(get_db)) -
             if req.workspace:
                 source = stream_workspace_chat(
                     stream_db, session_id, req.message, account_id=req.account_id, artifact_id=req.artifact_id,
+                    focus_symbol=req.focus_symbol, focus_days=req.focus_days,
+                    focus_range=req.focus_range.model_dump(mode="json") if req.focus_range else None,
                     run_spec=req.run_spec, chart_context=req.chart_context, client_request_id=req.client_request_id,
                 )
             else:

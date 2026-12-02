@@ -134,12 +134,12 @@ async def _ai_plan(
     gaps = [str(value)[:160] for value in gaps[:8]] if isinstance(gaps, list) else []
     if action == "daily" and not gaps:
         spec = parsed.get("spec")
-        if isinstance(spec, dict) and re.fullmatch(r"[03689]\d{5}", str(spec.get("symbol", ""))):
+        if isinstance(spec, dict) and re.fullmatch(r"[034689]\d{5}", str(spec.get("symbol", ""))):
             symbol = scope.get("symbol")
             if symbol and spec["symbol"] != symbol:
                 return initial
             mode = spec.get("mode")
-            if mode == "chart" and spec["symbol"] in get_symbols(text):
+            if mode == "chart" and (spec["symbol"] == symbol or spec["symbol"] in get_symbols(text)):
                 return {"action": "daily", "spec": {**spec, **(scope.get("range") or {})}}
             if mode in {"event", "strategy"}:
                 return {"action": "strategy_draft", "spec": {**spec, **(scope.get("range") or {})},
@@ -154,6 +154,7 @@ async def stream_workspace_chat(
     db: Session, session_id: int, message: str, *, account_id: int | None = None,
     artifact_id: int | None = None, run_spec: dict | None = None,
     chart_context: dict | None = None, client_request_id: str = "",
+    focus_symbol: str | None = None, focus_days: int | None = None, focus_range: dict | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     done = {"event": "done", "data": {"session_id": session_id}}
     if not _lock_session(db, session_id):
@@ -184,7 +185,9 @@ async def stream_workspace_chat(
             yield {"event": "status", "data": {"message": "该请求已接收。若连接中断，刷新会话查看结果。"}}
         yield done
         return
-    prior = _load_prior(db, session_id, account_id, artifact_id)
+    # A direct lookup shows fresh public data. Only an explicitly attached artifact
+    # can supply a previous strategy, frozen chart, or pending account action here.
+    prior = _load_prior(db, session_id, account_id, artifact_id) if artifact_id or not focus_symbol else None
     config = get_runtime_settings(db)
     saved = _persist_message(db, session_id, "user", message,
                              tool_calls=[{"client_request_id": client_request_id, "account_id": account_id}],
@@ -208,7 +211,9 @@ async def stream_workspace_chat(
         try:
             if chart_context:
                 _validate_chart_context(chart_context, prior)
-            plan = plan_research(message, prior=prior, run_spec=run_spec, chart_context=chart_context)
+            plan = plan_research(message, prior=prior, run_spec=run_spec, chart_context=chart_context,
+                                 focus_symbol=None if artifact_id else focus_symbol,
+                                 focus_range=focus_range or ({"recent_bars": focus_days} if focus_days else None))
         except ValueError as exc:
             message_error = str(exc)
             if message_error.startswith(("请先选择", "原图表", "所选")):

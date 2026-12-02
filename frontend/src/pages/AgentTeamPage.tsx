@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, KeyboardEvent, ReactNode } from 'react'
 import {
   ArrowUp, ArrowUpRight, AtSign, Bell, Briefcase, CheckCircle2, ChevronDown, Circle, CircleAlert,
-  CandlestickChart, ChartNoAxesCombined, ClipboardList, Filter, FlaskConical, FolderOpen, LineChart, Maximize2, MessageSquare, Minimize2,
+  CandlestickChart, ChartNoAxesCombined, ClipboardList, Filter, FlaskConical, FolderOpen, LineChart, MessageSquare,
   PanelLeft, Pin, PinOff, Plus, Radar, ShieldCheck, Sparkles, Square, Trash2, TrendingUp, Users, Wrench, X,
 } from 'lucide-react'
 import {
@@ -16,6 +16,8 @@ import { secondaryButton } from '../components/workbenchStyles'
 import { NAV_ITEMS, type RouteNavigate } from '../navigation'
 import { EmptyResearchEvidence, ResearchEvidence, evidenceLabels, isResearchArtifact, type ResearchViewOptions } from '../components/ResearchEvidence'
 import { asRecord, numberValue, type ResearchRow } from '../components/ResearchChart'
+import { StockQuickLookup, StockQuickProfile, type QuickStock } from '../components/StockQuickLookup'
+import { QuickPriceChart, type PriceRange } from '../components/QuickPriceChart'
 import './AgentTeamPage.css'
 
 interface AgentTeamPageProps {
@@ -90,10 +92,14 @@ function useResponsivePane(query: string) {
   return [open, setOpen] as const
 }
 
-type SavedResearchView = Record<number, { pin?: number; selections?: Record<number, ChartContext>; options?: Record<number, ResearchViewOptions> }>
+type LookupView = { stock: QuickStock; days: number; line?: boolean; open: boolean }
+type SavedResearchView = Record<number, { pin?: number; lookup?: LookupView; selections?: Record<number, ChartContext>; options?: Record<number, ResearchViewOptions> }>
 const viewStorageKey = 'makemoney:research-view'
 const activeSessionStorageKey = 'makemoney:research-session'
 const wideQuery = '(min-width: 1080px)'
+const quickPicks: QuickStock[] = [
+  { name: '贵州茅台', symbol: '600519' }, { name: '宁德时代', symbol: '300750' }, { name: '招商银行', symbol: '600036' },
+]
 
 function readSavedViews(): SavedResearchView {
   try { return JSON.parse(localStorage.getItem(viewStorageKey) ?? '{}') ?? {} }
@@ -116,6 +122,15 @@ function artifactScope(artifact: TeamArtifact) {
   const result = asRecord(artifact.payload.result ?? artifact.payload)
   const meta = asRecord(result.metadata ?? artifact.payload.metadata)
   return numberValue(artifact.payload.account_id ?? result.account_id ?? meta.account_id ?? asRecord(result.account).id)
+}
+
+function stockInArtifact(artifact?: TeamArtifact): QuickStock | undefined {
+  if (!artifact) return
+  const result = asRecord(artifact.payload.result ?? artifact.payload)
+  const metadata = asRecord(result.metadata)
+  const spec = asRecord(result.spec)
+  const code = String(metadata.symbol ?? spec.symbol ?? result.symbol ?? '').match(/\d{6}/)?.[0]
+  if (code) return { symbol: code, name: String(metadata.name ?? result.name ?? '') }
 }
 
 function stableMessages(messages: TeamMessage[], message: TeamMessage) {
@@ -261,13 +276,16 @@ function ResearchAction({ artifact, onConfirm, onNavigate }: {
   </section>
 }
 
-export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigate, onChanged, accounts, unreadAlerts, statusControl, onMonitorChanged, onAccountsChanged }: AgentTeamPageProps & {
+export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigate, onChanged, accounts, unreadAlerts, statusControl, onMonitorChanged, onAccountsChanged, stockRequest, renderStockTools, watchlistStocks }: AgentTeamPageProps & {
   active: boolean
   accounts: GuardianAccount[]
   unreadAlerts: number
   statusControl: ReactNode
   onMonitorChanged: () => void
   onAccountsChanged: () => void | Promise<void>
+  stockRequest?: QuickStock & { nonce: number }
+  renderStockTools?: (symbol: string, accountId?: number, name?: string) => ReactNode
+  watchlistStocks?: QuickStock[]
 }) {
   const [opened, setOpened] = useState(active)
   const [roster, setRoster] = useState<TeamRosterResponse | null>(null)
@@ -285,13 +303,14 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const [mentionIndex, setMentionIndex] = useState(0)
   const [leftOpen, setLeftOpen] = useResponsivePane(wideQuery)
   const [wide] = useResponsivePane(wideQuery)
-  const [mobileView, setMobileView] = useState<'chat' | 'analysis'>('chat')
-  const [expanded, setExpanded] = useState(false)
-  const [analysisWidth, setAnalysisWidth] = useState(50)
+  const [analysisWidth, setAnalysisWidth] = useState(52)
+  const [stockToolsOpen, setStockToolsOpen] = useState(false)
+  const [quickRange, setQuickRange] = useState<PriceRange>()
   const [manualArtifactId, setManualArtifactId] = useState<number>()
   const [selectedAccountId, setSelectedAccountId] = useState<number>()
   const [chartContext, setChartContext] = useState<{ artifactId: number; context: ChartContext }>()
   const [views, setViews] = useState<SavedResearchView>(readSavedViews)
+  const persistedViews = useRef(views)
   const [deleteTarget, setDeleteTarget] = useState<TeamSession | null>(null)
   const [selectedArtifact, setSelectedArtifact] = useState<{ card: TeamCard; createdAt?: string } | null>(null)
   const [recoverySessionId, setRecoverySessionId] = useState<number | null>(null)
@@ -304,20 +323,32 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const evidenceHeader = useRef<HTMLHeadingElement>(null)
   const analysisScroll = useRef<HTMLDivElement>(null)
   const splitterOrigin = useRef<{ start: number; width: number; total: number }>()
+  const handledStockRequest = useRef<number>()
+  const queuedStock = useRef<QuickStock>()
+  const lookupRevision = useRef(0)
 
   const canSend = !sessionBusy && !streaming
   const canCompose = canSend && recoverySessionId === null
   const canStop = streaming && !!stream.current && !stream.current.signal.aborted
   const activeSession = room?.session
+  const viewId = activeSession?.id ?? 0
+  const lookup = views[viewId]?.lookup
+  const visibleStock = lookup?.open ? lookup.stock : undefined
   const research = (room?.artifacts ?? []).filter(isResearchArtifact)
   const latest = research.reduce<TeamArtifact | undefined>((previous, candidate) => !previous || artifactTurn(candidate) > artifactTurn(previous) || (artifactTurn(candidate) === artifactTurn(previous) && candidate.id > previous.id) ? candidate : previous, undefined)
   const pinnedId = activeSession ? views[activeSession.id]?.pin : undefined
   const current = research.find(artifact => artifact.id === (manualArtifactId ?? pinnedId)) ?? latest
   const activeScope = current ? artifactScope(current) : null
   const canOpenCurrent = activeScope === null || activeScope === selectedAccountId
+  const artifactStock = canOpenCurrent ? stockInArtifact(current) : undefined
+  const relatedStock = artifactStock ? [lookup?.stock, ...(watchlistStocks ?? []), ...quickPicks].find(stock => stock?.symbol === artifactStock.symbol && stock.name) ?? artifactStock : lookup?.stock
+  const stockNote = current?.payload.kind === 'explanation' && canOpenCurrent ? artifactStock : undefined
+  const preservedChart = stockNote && current && !visibleStock ? research.reduce<TeamArtifact | undefined>((candidate, item) => {
+    const payload = asRecord(item.payload.result ?? item.payload)
+    return item.id < current.id && (!candidate || item.id > candidate.id) && artifactScope(item) === activeScope &&
+      stockInArtifact(item)?.symbol === stockNote.symbol && Array.isArray(payload.bars) && payload.bars.length ? item : candidate
+  }, undefined) : undefined
   const legacyArtifacts = (room?.artifacts ?? []).filter(artifact => !isResearchArtifact(artifact))
-  const chartSelection = current && activeSession ? views[activeSession.id]?.selections?.[current.id] : undefined
-  const chartOptions = current && activeSession ? views[activeSession.id]?.options?.[current.id] : undefined
   const mentionMatch = mentionCaret === null ? null : mentionAtCaret.exec(draft.slice(0, mentionCaret))
   const matchingMentions = mentionMatch ? mentions.filter(({ alias }) => alias.startsWith(mentionMatch[0])) : []
   const selectedMention = matchingMentions.length ? matchingMentions[mentionIndex % matchingMentions.length] : undefined
@@ -372,8 +403,8 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   useEffect(() => {
     const pane = messagesRef.current
-    if (active && (wide || mobileView === 'chat') && pane && followMessages.current) pane.scrollTop = pane.scrollHeight
-  }, [active, room?.messages, activity, streaming, wide, mobileView])
+    if (active && pane && followMessages.current && room?.messages.length) pane.scrollTop = pane.scrollHeight
+  }, [active, room?.messages, activity, streaming])
 
   useEffect(() => {
     if (activeSession?.id) roomPreference(activeSession.id)
@@ -381,17 +412,56 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   useEffect(() => {
     if (analysisScroll.current) analysisScroll.current.scrollTop = 0
-  }, [current?.id])
+  }, [visibleStock?.symbol ?? current?.id, activeSession?.id])
 
   useEffect(() => {
-    try { localStorage.setItem(viewStorageKey, JSON.stringify(views)) } catch { /* Browser storage is optional. */ }
+    if (views === persistedViews.current) return
+    try {
+      const next = readSavedViews()
+      const previous = persistedViews.current
+      for (const key of Object.keys(previous)) if (!(key in views)) delete next[Number(key)]
+      for (const key of Object.keys(views)) if (previous[Number(key)] !== views[Number(key)]) next[Number(key)] = views[Number(key)]
+      localStorage.setItem(viewStorageKey, JSON.stringify(next))
+    } catch { /* Browser storage is optional. */ }
+    persistedViews.current = views
   }, [views])
 
-  useEffect(() => {
-    if (active && canCompose && !room?.messages.length && (wide || mobileView === 'chat') && !streaming) {
-      requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
+  function showStock(stock: QuickStock) {
+    if (sessionBusy) {
+      queuedStock.current = stock
+      return
     }
-  }, [active, canCompose, wide, mobileView, room?.messages.length, streaming])
+    lookupRevision.current++
+    setStockToolsOpen(false)
+    setChartContext(undefined)
+    if (stock.symbol !== visibleStock?.symbol) setQuickRange(undefined)
+    setManualArtifactId(undefined)
+    setViews(previous => {
+      const saved = previous[viewId]
+      const prior = saved?.lookup?.stock.symbol === stock.symbol ? saved.lookup : undefined
+      return { ...previous, [viewId]: { ...saved, pin: undefined, lookup: { stock, days: prior?.days ?? 60, line: prior?.line, open: true } } }
+    })
+    if (analysisScroll.current) analysisScroll.current.scrollTop = 0
+  }
+
+  useEffect(() => {
+    if (!active || sessionBusy) return
+    if (stockRequest && handledStockRequest.current !== stockRequest.nonce) {
+      handledStockRequest.current = stockRequest.nonce
+      showStock({ symbol: stockRequest.symbol, name: stockRequest.name })
+    } else if (queuedStock.current) showStock(queuedStock.current)
+    queuedStock.current = undefined
+  }, [active, stockRequest, sessionBusy])
+
+  function showResearch(id: number) {
+    setViews(previous => {
+      const saved = previous[id]
+      if (!saved?.lookup?.open) return previous
+      return { ...previous, [id]: { ...saved, lookup: { ...saved.lookup, open: false } } }
+    })
+    setStockToolsOpen(false)
+    setQuickRange(undefined)
+  }
 
   function enterRoom(next: TeamSessionDetail | null) {
     followMessages.current = true
@@ -402,7 +472,9 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     setChartContext(undefined)
     setManualArtifactId(undefined)
     setSelectedAccountId(undefined)
-    setMobileView('chat')
+    lookupRevision.current++
+    setQuickRange(undefined)
+    setStockToolsOpen(false)
     setMentionCaret(null)
     setRecoverySessionId(null)
     if (!wide) setLeftOpen(false)
@@ -464,9 +536,12 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     const { signal } = controller
     const lastSavedMessageId = room?.messages.reduce((last, item) => Math.max(last, item.id), 0) ?? 0
     const attachedContext = chartContext
+    const sentRevision = lookupRevision.current
     const requestOptions: TeamChatOptions = {
       workspace: true,
       account_id: selectedAccountId,
+      ...(visibleStock && !attachedContext ? { focus_symbol: visibleStock.symbol, focus_days: lookup?.days, focus_range: quickRange } : {}),
+      ...(!visibleStock && canOpenCurrent && current && current.id !== latest?.id ? { artifact_id: current.id } : {}),
       client_request_id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       ...(attachedContext ? { artifact_id: attachedContext.artifactId, chart_context: attachedContext.context } : {}),
       ...options,
@@ -474,6 +549,11 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     let id = activeSession?.id
     let completed = false
     let failure = ''
+    const followArtifact = (artifact: TeamArtifact) => {
+      if (id === undefined || lookupRevision.current !== sentRevision || !isResearchArtifact(artifact)) return
+      if (visibleStock && artifact.payload.kind === 'explanation' && stockInArtifact(artifact)?.symbol === visibleStock.symbol) return
+      showResearch(id)
+    }
     setStreaming(true)
     setError('')
     setMentionCaret(null)
@@ -488,6 +568,13 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         const session = await api.createTeamSession(undefined, signal)
         current = { session, messages: [], artifacts: [] }
         id = session.id
+        const newId = session.id
+        setViews(previous => {
+          if (!previous[0]) return previous
+          const next = { ...previous, [newId]: previous[0] }
+          delete next[0]
+          return next
+        })
         setSessions((items) => [session, ...items])
       }
       followMessages.current = true
@@ -524,6 +611,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
               (data.tool === 'manage_watchlist' && ['add', 'remove'].includes(data.data?.action)))) onChanged()
             break
           case 'artifact':
+            followArtifact(data as TeamArtifact)
             setRoom((previous) => previous && previous.session.id === id && !previous.artifacts.some(artifact => artifact.id === data.id)
               ? { ...previous, artifacts: [...previous.artifacts, data as TeamArtifact] } : previous)
             break
@@ -549,6 +637,9 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         try {
           const saved = await api.getTeamSession(id, signal)
           if (!signal.aborted) {
+            const newArtifact = saved.artifacts.reduce<TeamArtifact | undefined>((latest, item) => isResearchArtifact(item) &&
+              artifactTurn(item) > lastSavedMessageId && (!latest || item.id > latest.id) ? item : latest, undefined)
+            if (newArtifact) followArtifact(newArtifact)
             setRoom(saved)
             setSessions((items) => [saved.session, ...items.filter((session) => session.id !== saved.session.id)])
             if (!completed && !saved.messages.some((item) => item.id > lastSavedMessageId && item.sender_role === 'user' && item.content === message)) {
@@ -577,10 +668,8 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     }
   }
 
-  function selectPane(pane: 'chat' | 'analysis', focus = false) {
-    setMobileView(pane)
-    if (pane === 'chat') setExpanded(false)
-    if (focus) requestAnimationFrame(() => pane === 'chat' ? composer.current?.focus({ preventScroll: true }) : evidenceHeader.current?.focus({ preventScroll: true }))
+  function focusComposer() {
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
   }
 
   function setArtifactSelection(artifactId: number, selection?: ChartContext) {
@@ -616,9 +705,11 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   }
 
   function revealEvidence(artifact: TeamArtifact) {
+    lookupRevision.current++
+    showResearch(viewId)
+    setChartContext(undefined)
     setManualArtifactId(artifact.id)
-    selectPane('analysis', !wide)
-    if (wide) requestAnimationFrame(() => evidenceHeader.current?.focus({ preventScroll: true }))
+    requestAnimationFrame(() => evidenceHeader.current?.focus({ preventScroll: true }))
   }
 
   function editPrompt(value: string, context?: { artifactId: number; context: ChartContext }) {
@@ -627,15 +718,21 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     else setDraft(value)
     setChartContext(context)
     setMentionCaret(null)
-    selectPane('chat', true)
+    focusComposer()
   }
 
-  function askFromChart(context: ChartContext, symbol?: string) {
-    if (!current) return
+  function askFromChart(artifact: TeamArtifact, context: ChartContext, symbol?: string) {
     const range = [context.date, context.start_date, context.end_date].filter(Boolean).join(' 至 ')
     const scope = [symbol, range, context.metric].filter(Boolean).join(' · ')
     const prompt = scope ? `请分析 ${scope}：` : '请基于这轮数据分析：'
-    editPrompt(prompt, { artifactId: current.id, context })
+    editPrompt(prompt, { artifactId: artifact.id, context })
+  }
+
+  function renderEvidence(artifact: TeamArtifact) {
+    return <ResearchEvidence key={artifact.id} artifact={artifact} selection={views[viewId]?.selections?.[artifact.id]} options={views[viewId]?.options?.[artifact.id]}
+      onSelection={selection => setArtifactSelection(artifact.id, selection)} onOptions={options => setArtifactOptions(artifact.id, options)}
+      onAsk={(context, symbol) => askFromChart(artifact, context, symbol)} busy={!canCompose}
+      onRun={spec => { void send('按更新后的规则检验结果。', { artifact_id: artifact.id, run_spec: spec, chart_context: undefined }) }} />
   }
 
   async function confirmAction(artifact: TeamArtifact, values: ResearchRow) {
@@ -695,7 +792,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   return (
     <section aria-label="MakeMoney 投资工作台"
-      className={`research-shell ${leftOpen ? 'has-navigation' : ''} ${expanded ? 'research-expanded' : ''} ${mobileView === 'analysis' ? 'mobile-analysis-active' : ''}`}
+      className={`research-shell ${leftOpen ? 'has-navigation' : ''}`}
       style={{ '--analysis-share': `${analysisWidth}%` } as CSSProperties}>
       {active && selectedArtifact && <TeamArtifactDialog {...selectedArtifact} watchlistSymbols={watchlistSymbols}
         onOpenStock={onOpenStock} onNavigate={onNavigate} onChanged={onChanged} onClose={() => setSelectedArtifact(null)} />}
@@ -720,7 +817,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
           <button className="research-new" type="button" onClick={() => void newSession()} disabled={!canSend}><Plus size={17} />新建对话</button>
           <nav aria-label="工作台导航" className="research-nav-items">
             {NAV_ITEMS.map(({ id, icon: Icon, label }) => <button key={id} type="button" aria-current={id === 'assistant' ? 'page' : undefined} onClick={() => {
-              if (id === 'assistant') selectPane('chat', true)
+              if (id === 'assistant') focusComposer()
               else onNavigate({ tab: id })
               if (!wide) setLeftOpen(false)
             }}><Icon size={18} strokeWidth={1.7} /><span>{label}</span>{id === 'monitor' && unreadAlerts > 0 && <small>{unreadAlerts}</small>}</button>)}
@@ -743,7 +840,6 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
               return <li key={role}><button type="button" disabled={!alias || !canCompose} onClick={() => {
                 if (alias) insertMention(alias)
                 if (!wide) setLeftOpen(false)
-                selectPane('chat')
               }}><Icon size={15} />{member.name}</button></li>
             })}</ul> : <p>{rosterError || '正在载入成员…'}</p>}
           </details>
@@ -755,17 +851,14 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         <button type="button" className="research-icon" aria-label={leftOpen ? '收起工作台导航' : '打开工作台导航'} aria-expanded={leftOpen}
           aria-controls={leftOpen ? 'team-sessions' : undefined} onClick={() => setLeftOpen(!leftOpen)}><PanelLeft size={19} strokeWidth={1.6} /></button>
         <span className="research-top-title"><strong>投资助手</strong>{activeSession?.title && !!room?.messages.length && <small title={activeSession.title}>{activeSession.title}</small>}</span>
+        <div className="research-top-lookup"><StockQuickLookup onSelect={showStock} /></div>
         <span className="research-top-status">{statusControl}</span>
         <button type="button" className="research-icon research-quick-new" aria-label="新建对话" disabled={!canSend} onClick={() => void newSession()}><Plus size={19} /></button>
       </header>
 
-      <nav className="research-mobile-tabs" aria-label="切换对话与分析">
-        <button type="button" aria-pressed={mobileView === 'chat'} onClick={() => selectPane('chat')}><MessageSquare size={17} strokeWidth={1.7} />对话</button>
-        <button type="button" aria-pressed={mobileView === 'analysis'} onClick={() => selectPane('analysis')}><ChartNoAxesCombined size={17} strokeWidth={1.7} />分析{latest && <span className="research-local-dot" />}</button>
-      </nav>
-
       <div className="research-workarea">
         <main aria-label="投资助手对话" className="research-chat">
+          <div className="research-chat-heading"><MessageSquare size={17} />投研对话</div>
           <div ref={messagesRef} onScroll={(event) => {
             const pane = event.currentTarget
             if (pane.clientHeight > 0) followMessages.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80
@@ -790,10 +883,13 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
             ) : (
               <div className="research-hello">
                 <span className="research-hello-icon"><Sparkles size={27} strokeWidth={1.65} /></span>
-                <h1>今天想研究什么？</h1>
-                <p>看行情、比较股票、检验自己的策略，或聊聊你的持仓。</p>
+                <h1>{visibleStock ? `聊聊${visibleStock.name || visibleStock.symbol}` : '今天想研究什么？'}</h1>
+                <p>{visibleStock ? '这只股票已带入对话，可以直接追问它的走势。' : '直接提问，或输入股票代码、简称查看行情。'}</p>
                 <div className="research-starters" aria-label="可编辑的提问示例">
-                  {starters.map(({ icon: Icon, label, prompt }) => <button key={prompt} type="button" disabled={!canCompose} onClick={() => editPrompt(prompt)}>
+                  {(visibleStock ? [
+                    { icon: LineChart, label: '分析走势', prompt: '这只股票最近走势如何？' },
+                    { icon: FlaskConical, label: '检验策略', prompt: '检验这只股票收盘突破此前 20 日最高价后的表现。' },
+                  ] : starters).map(({ icon: Icon, label, prompt }) => <button key={prompt} type="button" disabled={!canCompose} onClick={() => editPrompt(prompt)}>
                     <span className="research-starter-icon"><Icon size={17} strokeWidth={1.7} /></span>
                     <span><strong>{label}</strong><small>{prompt}</small></span><ArrowUpRight size={15} />
                   </button>)}
@@ -810,6 +906,10 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
             </div>}
             <form onSubmit={event => { event.preventDefault(); void send(draft) }} className="research-composer">
               <label htmlFor="team-composer" className="sr-only">问投资助手</label>
+              {visibleStock && <div className="research-attachment"><CandlestickChart size={14} />
+                <span>正在研究 {[visibleStock.name, visibleStock.symbol].filter(Boolean).join(' · ')}</span>
+                <button type="button" className="research-icon" aria-label="结束股票快查" onClick={() => { lookupRevision.current++; showResearch(viewId) }}><X size={13} /></button>
+              </div>}
               {chartContext && <div className="research-attachment"><ChartNoAxesCombined size={14} />
                 <span>已引用图表{chartContext.context.date || chartContext.context.start_date ? ` · ${[chartContext.context.date, chartContext.context.start_date, chartContext.context.end_date].filter(Boolean).join(' 至 ')}` : ''}</span>
                 <button type="button" className="research-icon" aria-label="移除图表引用" onClick={() => setChartContext(undefined)}><X size={13} /></button>
@@ -823,7 +923,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                 <textarea id="team-composer" ref={composer} rows={3} readOnly={!canCompose} aria-disabled={!canCompose} value={draft}
                   aria-autocomplete="list" aria-controls={selectedMention ? 'team-mentions' : undefined}
                   aria-activedescendant={selectedMention ? `team-mention-${selectedMention.role}` : undefined}
-                  placeholder="问投资助手…" onChange={event => {
+                  placeholder={visibleStock ? `问问${visibleStock.name || visibleStock.symbol}…` : '问投资助手…'} onChange={event => {
                     setDraft(event.target.value)
                     setMentionCaret(event.target.selectionStart)
                     setMentionIndex(0)
@@ -853,7 +953,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
           </div>
         </main>
 
-        {wide && !expanded && <div role="separator" className="research-splitter" tabIndex={0} aria-label="调整分析区宽度" aria-orientation="vertical"
+        {wide && <div role="separator" className="research-splitter" tabIndex={0} aria-label="调整分析区宽度" aria-orientation="vertical"
           aria-valuemin={34} aria-valuemax={65} aria-valuenow={analysisWidth} onKeyDown={event => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
             event.preventDefault()
@@ -869,25 +969,37 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         <aside aria-label="分析看板" className="research-analysis">
           <header className="research-analysis-top">
             <div><span className="research-analysis-mark"><ChartNoAxesCombined size={19} strokeWidth={1.7} /></span><h2 ref={evidenceHeader} tabIndex={-1}>分析看板</h2></div>
-            <span className="research-follow-label"><span className="research-local-dot" />{pinnedId ? '已固定' : manualArtifactId && current?.id !== latest?.id ? '历史图表' : '跟随本轮'}</span>
-            {current && canOpenCurrent && <button type="button" title={pinnedId === current.id ? '取消固定' : '固定此图'} aria-label={pinnedId === current.id ? '取消固定' : '固定此图'} aria-pressed={pinnedId === current.id} className="research-icon" onClick={togglePin}>
+            <span className="research-follow-label"><span className="research-local-dot" />{visibleStock ? '个股快查' : pinnedId ? '已固定' : manualArtifactId && current?.id !== latest?.id ? '历史图表' : '跟随对话'}</span>
+            {visibleStock && current && <button type="button" className="research-board-link" onClick={() => revealEvidence(current)}>本轮分析<ArrowUpRight size={14} /></button>}
+            {!visibleStock && relatedStock && <button type="button" className="research-board-link" onClick={() => showStock(relatedStock)}>{relatedStock.name || relatedStock.symbol}资料<ArrowUpRight size={14} /></button>}
+            {!visibleStock && current && canOpenCurrent && <button type="button" title={pinnedId === current.id ? '取消固定' : '固定此图'} aria-label={pinnedId === current.id ? '取消固定' : '固定此图'} aria-pressed={pinnedId === current.id} className="research-icon" onClick={togglePin}>
               {pinnedId === current.id ? <PinOff size={17} /> : <Pin size={17} />}
-            </button>}
-            {wide && <button type="button" title={expanded ? '还原分析区' : '放大分析区'} aria-label={expanded ? '还原分析区' : '放大分析区'} className="research-icon" onClick={() => setExpanded(!expanded)}>
-              {expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
             </button>}
           </header>
           <div ref={analysisScroll} className="research-analysis-scroll">
-            {(pinnedId || manualArtifactId) && current?.id !== latest?.id && <div className="research-follow-notice"><span>有更新的看板</span><button type="button" className="research-secondary" onClick={resetFollow}>恢复自动跟随<ArrowUpRight size={14} /></button></div>}
-            {current && canOpenCurrent ? <ResearchEvidence key={current.id} artifact={current} selection={chartSelection} options={chartOptions}
-              onSelection={selection => setArtifactSelection(current.id, selection)} onOptions={options => setArtifactOptions(current.id, options)} onAsk={askFromChart} busy={!canCompose}
-              onRun={spec => {
-                selectPane('chat')
-                void send('按更新后的规则检验结果。', { artifact_id: current.id, run_spec: spec, chart_context: undefined })
-              }} /> : current ?
+            {!visibleStock && (pinnedId || manualArtifactId) && current?.id !== latest?.id && <div className="research-follow-notice"><span>有更新的看板</span><button type="button" className="research-secondary" onClick={resetFollow}>恢复自动跟随<ArrowUpRight size={14} /></button></div>}
+            {visibleStock && lookup ? <div className="research-quick-stock">
+              <StockQuickProfile key={visibleStock.symbol} stock={visibleStock} />
+              <QuickPriceChart key={`${visibleStock.symbol}-${lookup.days}`} symbol={visibleStock.symbol} days={lookup.days} line={Boolean(lookup.line)}
+                onLine={line => setViews(previous => ({ ...previous, [viewId]: { ...previous[viewId], lookup: { ...lookup, line } } }))}
+                onDays={days => {
+                  if (days === lookup.days) return
+                  setQuickRange(undefined)
+                  setViews(previous => ({ ...previous, [viewId]: { ...previous[viewId], lookup: { ...lookup, days } } }))
+                }} onRange={setQuickRange} onAsk={editPrompt} busy={!canCompose} />
+              {current && stockNote?.symbol === visibleStock.symbol && renderEvidence(current)}
+              {renderStockTools && <section className="quick-stock-tools">
+                <button type="button" className="research-board-tools" aria-expanded={stockToolsOpen} onClick={() => setStockToolsOpen(!stockToolsOpen)}><Wrench size={16} />深度研究与工具<ChevronDown size={15} /></button>
+                {stockToolsOpen && renderStockTools(visibleStock.symbol, selectedAccountId, visibleStock.name)}
+              </section>}
+            </div> : current && canOpenCurrent ? <>
+              {preservedChart && renderEvidence(preservedChart)}
+              {renderEvidence(current)}
+            </> : current ?
                 <section className="research-scope"><ShieldCheck size={25} /><h2>请选择对应账本</h2><p>这份资料需要使用生成它的账本。</p>
-                  <button type="button" className="research-primary" onClick={() => selectPane('chat', true)}>回到对话</button>
-                </section> : <EmptyResearchEvidence onPrompt={editPrompt} loading={streaming} />}
+                  <button type="button" className="research-primary" onClick={() => focusComposer()}>回到对话</button>
+                </section> : <EmptyResearchEvidence onPrompt={editPrompt} loading={streaming} onStock={showStock}
+                  stocks={watchlistStocks?.length ? watchlistStocks.slice(0, 5) : quickPicks} hasWatchlist={Boolean(watchlistStocks?.length)} />}
             {Boolean(tasks.length || thought || legacyArtifacts.length) && <details className="research-legacy"><summary><ClipboardList size={16} />任务与历史产物</summary>
               {thought && <p>{thought}</p>}
               {tasks.map(task => {

@@ -1,16 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { ShieldAlert, TrendingUp } from 'lucide-react'
 import { api, type ExecutionStatus, type GuardianAccount, type GuardianOverview, type MonitorStatus, type WatchlistRow } from './api/client'
-import { StockSearchSelect } from './components/StockSearchSelect'
+import { StockQuickLookup } from './components/StockQuickLookup'
 import { ToastProvider } from './components/Toast'
 import { NAV_ITEMS, type RouteNavigate, type WorkbenchTab, type MonitorTab, type TradeDeskTab } from './navigation'
 import { GuardianHomePage } from './pages/GuardianHomePage'
 import { MonitorPage } from './pages/MonitorPage'
-import { ResearchHubPage } from './pages/ResearchHubPage'
 import { AgentTeamPage } from './pages/AgentTeamPage'
 
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(module => ({ default: module.SettingsPage })))
 const TradeDeskPage = lazy(() => import('./pages/TradeDeskPage').then(module => ({ default: module.TradeDeskPage })))
+const StockLabPage = lazy(() => import('./pages/StockLabPage').then(module => ({ default: module.StockLabPage })))
 
 export default function App() {
   return <ToastProvider><Workbench /></ToastProvider>
@@ -20,7 +20,7 @@ function Workbench() {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('assistant')
   const [monitorSubTab, setMonitorSubTab] = useState<MonitorTab>('rules')
   const [tradeDeskSubTab, setTradeDeskSubTab] = useState<TradeDeskTab>('ledger')
-  const [symbol, setSymbol] = useState('600519')
+  const [stockRequest, setStockRequest] = useState<{ symbol: string; name: string; nonce: number }>()
   const [accounts, setAccounts] = useState<GuardianAccount[]>([])
   const [accountsError, setAccountsError] = useState('')
   const [accountId, setAccountId] = useState<number>()
@@ -112,13 +112,22 @@ function Workbench() {
     }
   }, [refreshMonitor, refreshExecution])
 
+  const openStock = useCallback((symbol: string, name?: string) => {
+    const label = name || watchlist.find(stock => stock.symbol === symbol)?.name || symbol
+    setStockRequest(previous => ({ symbol, name: label, nonce: (previous?.nonce ?? 0) + 1 }))
+    setActiveTab('assistant')
+  }, [watchlist])
+
   const navigate: RouteNavigate = useCallback(intent => {
     if (intent.accountId != null) setAccountId(intent.accountId)
-    if (intent.symbol) setSymbol(intent.symbol)
+    if (intent.tab === 'research-hub' && intent.symbol) {
+      openStock(intent.symbol)
+      return
+    }
     if (intent.monitorSubTab) setMonitorSubTab(intent.monitorSubTab)
     if (intent.tradeDeskSubTab) setTradeDeskSubTab(intent.tradeDeskSubTab)
-    setActiveTab(intent.tab === 'research-hub' && intent.researchSubTab === 'team' ? 'assistant' : intent.tab)
-  }, [])
+    setActiveTab(intent.tab === 'research-hub' ? 'assistant' : intent.tab)
+  }, [openStock])
 
   const unreadCount = monitorStatus?.unread_alerts_count ?? 0
   const heartbeatLabel = execution?.is_halted ? '执行熔断'
@@ -164,8 +173,12 @@ function Workbench() {
       <div className="flex min-w-0 flex-1 flex-col">
         <div hidden={!assistantActive}>
           <AgentTeamPage active={assistantActive} accounts={accounts} unreadAlerts={unreadCount} statusControl={executionLink}
-            watchlistSymbols={watchlistSymbols}
-            onOpenStock={next => navigate({ tab: 'research-hub', researchSubTab: 'stock', symbol: next })}
+            watchlistSymbols={watchlistSymbols} watchlistStocks={watchlist} stockRequest={stockRequest} onOpenStock={openStock}
+            renderStockTools={(code, scopeId, name) => <Suspense fallback={<p role="status">正在打开个股工具…</p>}>
+              <StockLabPage key={code} symbol={code} stockName={name} embedded watchlist={watchlist} watchlistSymbols={watchlistSymbols}
+                account={undefined} guardianAccountId={scopeId} onSelectSymbol={openStock}
+                onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} />
+            </Suspense>}
             onNavigate={navigate} onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} onAccountsChanged={refreshAccounts} />
         </div>
         {!assistantActive && <header role="banner" className="sticky top-0 z-10 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-zinc-200 bg-white px-3 py-2 sm:px-5 md:flex md:h-14 md:gap-4 md:py-0">
@@ -175,8 +188,7 @@ function Workbench() {
           </select>
           <span className="hidden min-w-0 truncate text-sm font-medium text-zinc-600 md:block">{selectedNav?.label}</span>
           <div role="search" aria-label="A 股快查" className="col-span-2 row-start-2 min-w-0 md:ml-auto md:w-72">
-            <StockSearchSelect placeholder="快查 A 股代码或简称"
-              onSelect={stock => navigate({ tab: 'research-hub', researchSubTab: 'stock', symbol: stock.symbol })} />
+            <StockQuickLookup onSelect={stock => openStock(stock.symbol, stock.name)} />
           </div>
           {executionLink}
         </header>}
@@ -187,10 +199,6 @@ function Workbench() {
             onExecutionChanged={refreshStatus} onHostStatus={setMonitorHost} />}
           {activeTab === 'monitor' && <MonitorPage key={monitorSubTab} initialTab={monitorSubTab} status={monitorStatus} monitorHost={monitorHost}
             automationEnabled={monitorEnabled} onChanged={refreshStatus} onNavigate={navigate} />}
-          <div hidden={activeTab !== 'research-hub'}>
-            <ResearchHubPage active={activeTab === 'research-hub'} subTab="stock" symbol={symbol} accountId={accountId}
-              watchlist={watchlist} watchlistSymbols={watchlistSymbols} onNavigate={navigate} onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} />
-          </div>
           {activeTab === 'trade-desk' && <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在打开账本…</p>}>
             <TradeDeskPage key={tradeDeskSubTab} initialTab={tradeDeskSubTab} accountId={accountId} onNavigate={navigate} onChanged={refreshWatchlist} />
           </Suspense>}

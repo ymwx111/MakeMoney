@@ -6,6 +6,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.data.market_data import POPULAR_ASHARES
+from app.data.stock_lookup import local_stock_matches
 
 
 CAPABILITIES = [
@@ -19,7 +20,7 @@ CAPABILITIES = [
     {"id": "financials", "label": "上市公司财务摘要", "fields": ["报告期", "披露日期", "营收", "净利润", "每股收益"], "frequency": "报告期", "coverage": "沪深部分报告期，按实际来源覆盖"},
 ]
 
-_CODE = re.compile(r"(?<![\d.])([03689]\d{5})(?!\d|\s*(?:元|万|股(?!票)|手))")
+_CODE = re.compile(r"(?<![\d.])([034689]\d{5})(?!\d|\s*(?:元|万|股(?!票)|手))")
 _DATE = re.compile(r"(?<!\d)(20\d{2})\s*(?:年|[-/.])\s*(\d{1,2})\s*(?:月|[-/.])\s*(\d{1,2})\s*(?:日|号)?(?!\d)")
 _MONTH = re.compile(r"(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月(?!\s*\d{1,2}\s*(?:日|号))")
 _TRAILING_DAYS = re.compile(r"(?:最近|近|过去|往前|向前)\s*([0-9]+)\s*(?:个)?\s*(?:交易日|根(?:(?:日)?[Kk]线?)?|天|日)")
@@ -46,7 +47,9 @@ def security_name(symbol: str) -> str:
 
 def get_symbols(text: str) -> list[str]:
     matches = [(match.start(), match[1]) for match in _CODE.finditer(text)]
-    for name, symbol in {**{v: k for k, v in _NAME_BY_CODE.items()}, **_NAMES}.items():
+    for row in local_stock_matches(text):
+        matches.append((text.casefold().index(row["name"].casefold()), row["symbol"]))
+    for name, symbol in _NAMES.items():
         for match in re.finditer(re.escape(name), text):
             matches.append((match.start(), symbol))
     return list(dict.fromkeys(symbol for _, symbol in sorted(matches)))
@@ -174,6 +177,7 @@ def _conditions(text: str) -> tuple[list[dict], set[str]]:
 def plan_research(
     text: str, *, prior: dict | None = None, run_spec: dict | None = None,
     chart_context: dict | None = None, today: date | None = None,
+    focus_symbol: str | None = None, focus_range: dict | None = None,
 ) -> dict:
     today = today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     old = (prior or {}).get("spec") or {}
@@ -182,9 +186,11 @@ def plan_research(
     if run_spec is not None:
         return {"action": "daily", "spec": run_spec, "use_snapshot": bool(prior), "rules_confirmed": True}
     symbols = get_symbols(text)
-    main_symbol = symbols[0] if symbols else old.get("symbol", "")
+    main_symbol = symbols[0] if symbols else focus_symbol or old.get("symbol", "")
     date_range = parse_range(normalized, today)
     previous_range = _range_in(old)
+    if focus_symbol and (main_symbol == focus_symbol or _COMPARE.search(text)):
+        previous_range = focus_range or {}
     selected_range = False
     if chart_context and (not symbols or main_symbol == old.get("symbol")):
         selected = chart_context.get("date")
@@ -212,7 +218,7 @@ def plan_research(
     if _MARKET.search(text) and not symbols:
         return {"action": "market"}
     if _COMPARE.search(text) and main_symbol and not _STRATEGY.search(text):
-        previous = old.get("symbol")
+        previous = focus_symbol or old.get("symbol")
         if len(symbols) == 1 and previous and symbols[0] != previous:
             symbols.insert(0, previous)
         if len(symbols) >= 2:
@@ -226,6 +232,8 @@ def plan_research(
     if re.search(r"新闻|公告|发生了什么|消息", text) and main_symbol and not _STRATEGY.search(text):
         return {"action": "events", "symbol": main_symbol, "range": date_range or previous_range,
                 "disclosure": "公告" in text}
+    if main_symbol and re.search(r"基本(?:信息|资料|情况)|公司(?:简介|概况)|哪个(?:行业|交易所)|什么行业|所属行业|上市(?:日期|时间|地点)|(?:何时|什么时候|哪年|哪天|在哪(?:里)?|哪儿)上市", text):
+        return {"action": "stock_profile", "symbol": main_symbol}
     if re.search(r"是什么|什么意思|什么是|怎么理解|怎么计算|怎么算", text) and not symbols and not date_range:
         return {"action": "explain"}
     if (_STRATEGY.search(normalized)
@@ -316,7 +324,7 @@ def plan_research(
             return {"action": "financials", "symbols": symbols or [main_symbol], "range": date_range,
                     "period_basis": not bool(re.search(r"披露|公布|发布日期", text))}
         return {"action": "needs_fundamentals", "symbol": main_symbol, "range": date_range}
-    if main_symbol and (bool(symbols) or _TECH.search(text) or date_range or _RANGE_WORDS.search(text) or re.search(r"怎么样|分析|技术面|看看|查一下|股价|行情", text)):
+    if main_symbol and (bool(symbols) or _TECH.search(text) or date_range or _RANGE_WORDS.search(text) or re.search(r"怎么样|表现|分析|技术面|看看|查一下|股价|行情|涨跌|涨幅|跌幅|涨了|跌了", text)):
         windows = [int(value) for value in re.findall(r"(\d+)\s*日均线", normalized)]
         spec = {"mode": "chart", "symbol": main_symbol, "ma_windows": windows or old.get("ma_windows") or [5, 20, 60]}
         return {"action": "daily", "spec": {**spec, **(date_range or previous_range or {"recent_bars": 120})},
@@ -324,7 +332,7 @@ def plan_research(
                 "analyze_cause": bool(re.search(r"为什么|为何|原因", text))}
     if _TECH.search(text) or date_range:
         return {"action": "needs_symbol", "range": date_range}
-    return {"action": "open"}
+    return {"action": "open", "symbol": main_symbol, "range": previous_range} if main_symbol else {"action": "open"}
 
 
 def explain_concept(text: str) -> dict[str, Any]:

@@ -11,6 +11,7 @@ from app.api.guardian_routes import guardian_router
 from app.api.monitor_routes import monitor_router
 from app.api.platform_routes import platform_router
 from app.api.routes import router as api_router
+from app.api.stock_chart import stock_chart_router
 from app.api.team_routes import team_router
 from app.core.database import SessionLocal, bootstrap_database
 from app.core.config import settings
@@ -102,6 +103,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+app.include_router(stock_chart_router)
 app.include_router(team_router)
 app.include_router(monitor_router)
 app.include_router(platform_router)

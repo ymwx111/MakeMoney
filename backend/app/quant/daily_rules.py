@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Window = Annotated[int, Field(strict=True, ge=1, le=500)]
 Rate = Annotated[float, Field(ge=0, lt=1, allow_inf_nan=False)]
+ASHARE_CODE_PATTERN = r"^(?:60[0135]|68[89]|00[0123]|30[01]|[48]\d{2}|92\d)\d{3}$"
+AShareCode = Annotated[str, Field(pattern=ASHARE_CODE_PATTERN,
+                                  min_length=6, max_length=6)]
 
 
 class RuleModel(BaseModel):
@@ -95,8 +98,7 @@ def lookback(rule):
 
 class DailySpec(RuleModel):
     mode: Literal["chart", "event", "strategy"]
-    symbol: str = Field(pattern=r"^(?:60[0135]|68[89]|00[0123]|30[01]|[48]\d{2}|92\d)\d{3}$",
-                        min_length=6, max_length=6)
+    symbol: AShareCode
     start_date: date | None = None
     end_date: date | None = None
     recent_bars: int | None = Field(default=None, strict=True, ge=1, le=10000)

@@ -19,6 +19,8 @@ import { panelClass, secondaryButton } from '../components/workbenchStyles'
 
 interface Props {
   symbol: string
+  stockName?: string
+  embedded?: boolean
   watchlist: (Pick<WatchlistRow, 'symbol' | 'name'> & Partial<Pick<WatchlistRow, 'change_pct'>>)[]
   watchlistSymbols: Set<string>
   account: AccountSummary | undefined
@@ -115,7 +117,7 @@ function parseThesisItems(raw: string): string[] {
   return text.split(/\r?\n/).map((line) => line.trim().replace(/^(?:\d+[.)、．）]\s*|[-*]\s+)/, '')).filter(Boolean)
 }
 
-export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, guardianAccountId, onSelectSymbol, onChanged, onMonitorChanged }: Props) {
+export function StockLabPage({ symbol, stockName, embedded, watchlist, watchlistSymbols, account, guardianAccountId, onSelectSymbol, onChanged, onMonitorChanged }: Props) {
   const { showToast } = useToast()
   const [stockData, setStockData] = useState<(StockOverview & { requestedSymbol: string }) | null>(null)
   const [loading, setLoading] = useState(false)
@@ -131,6 +133,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
   const buyDialog = useRef<HTMLDialogElement>(null)
   const overview = stockData?.requestedSymbol === symbol ? stockData : null
   const activeSymbol = overview?.symbol ?? symbol
+  const activeName = overview?.name || stockName || watchlist.find(item => item.symbol === symbol)?.name || symbol
   const inWatchlist = watchlistSymbols.has(activeSymbol)
   const ind = overview?.indicators || {}
   const spotPrice = Number(overview?.spot?.price)
@@ -146,15 +149,15 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
     : undefined
 
   useEffect(() => {
-    let active = true
+    const controller = new AbortController()
     if (!symbol) return
     setLoading(true)
     setError(null)
-    api.getStockOverview(symbol, 180)
-      .then((data) => { if (active) setStockData({ ...data, requestedSymbol: symbol }) })
-      .catch((error) => { if (active) setError(error instanceof Error ? error.message : '获取个股行情失败') })
-      .finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
+    api.getStockOverview(symbol, 180, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setStockData({ ...data, requestedSymbol: symbol }) })
+      .catch((error) => { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : '获取个股行情失败') })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
   }, [symbol])
 
   const handleAnalyze = async () => {
@@ -175,16 +178,15 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
   }
 
   const handleToggleWatchlist = async () => {
-    if (!overview) return
     setWatchlistBusy(true)
     try {
       if (inWatchlist) {
-        await api.removeWatchlist(overview.symbol)
+        await api.removeWatchlist(activeSymbol)
       } else {
-        await api.addWatchlist({ symbol: overview.symbol, name: overview.name })
+        await api.addWatchlist({ symbol: activeSymbol, name: activeName })
       }
       await onChanged()
-      showToast(`已将 ${overview.name} ${inWatchlist ? '移出' : '加入'}自选股`, 'success')
+      showToast(`已将 ${activeName} ${inWatchlist ? '移出' : '加入'}自选股`, 'success')
     } catch (error) {
       showToast(error instanceof Error ? error.message : '更新自选股失败', 'error')
     } finally {
@@ -243,15 +245,14 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
     <div className="space-y-5">
       {/* Top Search & Stock Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <StockSearchSelect
+        {!embedded && <StockSearchSelect
           className="w-full max-w-md"
           placeholder="搜代码或简称（如 600206 / 有研新材）"
           showSubmitButton
           clearOnSelect
           onSelect={(s) => onSelectSymbol(s.symbol)}
-        />
+        />}
 
-        {overview && (
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={handleToggleWatchlist}
@@ -268,24 +269,24 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
             </button>
             <button
               onClick={openBuyDialog}
-              className="rounded-lg border border-blue-200 bg-white px-3.5 py-2 text-sm font-medium text-[#1D4ED8] transition hover:bg-blue-50"
+              disabled={!overview}
+              className="rounded-lg border border-blue-200 bg-white px-3.5 py-2 text-sm font-medium text-[#1D4ED8] transition hover:bg-blue-50 disabled:opacity-50"
             >
               模拟买入
             </button>
             <button type="button" className={secondaryButton}
-              onClick={() => setMonitorStock({ symbol: activeSymbol, name: overview.name, price: latestPrice })}>
+              onClick={() => setMonitorStock({ symbol: activeSymbol, name: activeName, price: latestPrice > 0 ? latestPrice : undefined })}>
               <BellPlus size={16} strokeWidth={1.5} aria-hidden="true" /> 设条件单
             </button>
             <button
               onClick={handleAnalyze}
-              disabled={analyzing}
+              disabled={analyzing || !overview}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white transition hover:bg-[#1E40AF] active:translate-y-[1px] disabled:opacity-60"
             >
               <Sparkles className="h-4 w-4" />
               {analyzing ? 'DeepSeek 投委会辩论中...' : '运行多智能体深度诊股'}
             </button>
           </div>
-        )}
       </div>
 
       {monitorStock && <MonitorRuleDialog initialStock={monitorStock} onClose={() => setMonitorStock(undefined)} onCreated={() => {
@@ -299,7 +300,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
         </div>
       )}
 
-      <div role="group" aria-label="自选股快捷切换" className="flex min-w-0 items-center gap-3 rounded-xl border border-zinc-200 bg-white px-3 py-2">
+      {!embedded && <div role="group" aria-label="自选股快捷切换" className="flex min-w-0 items-center gap-3 rounded-xl border border-zinc-200 bg-white px-3 py-2">
         <span className="shrink-0 text-xs font-semibold text-zinc-600">自选股快捷切换</span>
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto p-1">
           {watchlist.length === 0 && <span className="whitespace-nowrap text-xs text-zinc-500">暂无自选股</span>}
@@ -319,7 +320,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
             </button>
           ))}
         </div>
-      </div>
+      </div>}
 
       {guardianAccountId !== undefined && <StockGuardianContext key={`${guardianAccountId}:${activeSymbol}`} accountId={guardianAccountId} symbol={activeSymbol} />}
 
@@ -445,7 +446,7 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
               </div>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-8">
+            <div className={`mt-4 grid grid-cols-2 gap-4 ${embedded ? '' : 'sm:grid-cols-4 lg:grid-cols-8'}`}>
               {[
                 { label: 'MACD', val: ind.macd_signal || '--' },
                 { label: 'RSI(14)', val: ind.rsi14 ?? '--' },
@@ -465,12 +466,12 @@ export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, gua
           </div>
 
           {/* Main Asymmetric Grid: Chart (7) + News (5) */}
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-8">
+          <div className={`grid grid-cols-1 gap-6 ${embedded ? '' : 'lg:grid-cols-12'}`}>
+            {!embedded && <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-8">
               <KlineChart data={overview.kline} height={360} />
-            </div>
+            </div>}
 
-            <div className="min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
+            <div className={`min-w-0 rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] ${embedded ? '' : 'lg:col-span-4'}`}>
               <div className="mb-3 flex items-center gap-2">
                 <Newspaper className="h-4 w-4 text-[#1D4ED8]" />
                 <h2 className="text-sm font-semibold text-zinc-900">近期个股资讯与舆情</h2>

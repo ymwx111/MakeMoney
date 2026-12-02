@@ -87,9 +87,12 @@ export function ResearchChart({ dates, lines, candles, markers, showCandles = tr
   useEffect(() => {
     const node = container.current
     if (!node || !dates.length) return
+    const plotHeight = () => window.matchMedia('(max-width: 720px)').matches
+      ? Math.min(height, Math.max(125, Math.min(185, Math.floor(window.innerHeight * .175))))
+      : height
     const chart = createChart(node, {
       width: Math.max(1, node.clientWidth),
-      height,
+      height: plotHeight(),
       layout: { background: { type: ColorType.Solid, color: '#ffffff' }, textColor: '#5b6c66', fontSize: 11 },
       grid: { vertLines: { color: '#f0f3f1' }, horzLines: { color: '#edf1ef' } },
       crosshair: { mode: CrosshairMode.Normal },
@@ -150,16 +153,19 @@ export function ResearchChart({ dates, lines, candles, markers, showCandles = tr
     })
     chart.subscribeCrosshairMove(event => setHover(chartDate(event.time)))
     chart.timeScale().subscribeVisibleLogicalRangeChange(paintSelection)
-    const observer = new ResizeObserver(() => {
+    const resize = () => {
       if (node.clientWidth > 0) {
-        chart.resize(node.clientWidth, height)
+        chart.resize(node.clientWidth, plotHeight())
         paintSelection()
       }
-    })
+    }
+    const observer = new ResizeObserver(resize)
     observer.observe(node)
+    window.addEventListener('resize', resize)
     paintSelection()
     return () => {
       observer.disconnect()
+      window.removeEventListener('resize', resize)
       chart.remove()
       chartRef.current = undefined
     }

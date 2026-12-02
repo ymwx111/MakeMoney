@@ -443,12 +443,12 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
         </section>)
 
   return (
-    <div className="research-evidence">
+    <div className="research-evidence" data-plotted={tab === 'view' && hasChart || undefined}>
       <header className="research-evidence-title">
         <span className="research-type"><BookOpenText size={14} />{evidenceLabels[kind] || '研究资料'}</span>
         <h2>{artifact.title}</h2>
         {(symbol || tradingStart || tradingEnd) && <p>{[symbol, [tradingStart, tradingEnd].filter(Boolean).join(' 至 '), meta.frequency ? cellText(meta.frequency) : ''].filter(Boolean).join(' · ')}</p>}
-        {summary && <p>{summary}</p>}
+        {summary && (!hasChart || tab !== 'view') && <p>{summary}</p>}
       </header>
       <div className="research-tabs" aria-label="分析内容">
         <button type="button" aria-pressed={tab === 'view'} onClick={() => setTab('view')}><ChartNoAxesCombined size={15} />分析</button>
@@ -540,6 +540,7 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
           <button type="button" className="research-primary" onClick={askSelected} disabled={busy || Boolean(selectRange && rangeStart)}>{selection ? '问这段' : '根据本图追问'}<ArrowUpRight size={15} /></button>
         </div>}
       </>}
+      {summary && hasChart && tab === 'view' && <p className="research-muted">{summary}</p>}
       {tab === 'data' && <>
         {bars.length > 0 && <EvidenceSection title={`原始行情 · ${bars.length} 行`} rows={bars} onPick={pointFor} selected={selection} />}
         {conditionRows.length > 0 && <EvidenceSection title="逐日条件明细" rows={conditionRows} onPick={pointFor} selected={selection} />}
@@ -597,16 +598,23 @@ const explore = [
   { icon: FlaskConical, title: '策略研究', detail: '检查量价信号、后续收益和回撤', prompt: '检验贵州茅台 2024 年收盘突破此前 20 日最高价、成交量超过此前 5 日均量 1.5 倍后的表现。' },
 ]
 
-export function EmptyResearchEvidence({ onPrompt, loading }: { onPrompt: (value: string) => void; loading: boolean }) {
+export function EmptyResearchEvidence({ onPrompt, loading, onStock, stocks, hasWatchlist }: {
+  onPrompt: (value: string) => void
+  loading: boolean
+  onStock: (stock: { symbol: string; name: string }) => void
+  stocks: { symbol: string; name: string }[]
+  hasWatchlist: boolean
+}) {
   return (
     <div className="research-empty">
-      <div className="research-empty-hero">
-        <div className="research-empty-grid" aria-hidden="true"><div className="research-empty-candles">{[42, 54, 34, 59, 76, 51, 69, 95, 71, 96, 110, 90, 112].map((value, i) => <i key={i} style={{ height: `${16 + i % 4 * 7}px`, bottom: `${value}px` }} />)}</div></div>
-        <div className="research-empty-heading"><div className="research-empty-icon"><ChartNoAxesCombined size={23} strokeWidth={1.7} /></div>
-          <h2>{loading ? '正在收集本轮资料' : '沿着问题查看数据'}</h2>
-          <p>{loading ? '图表和来源会随结果一起更新。' : '在这里查看与回答对应的图表、原始数据与来源。'}</p>
-        </div>
-      </div>
+      <section className="research-stock-picks">
+        <h2>{hasWatchlist ? '我的自选' : '个股快查'}</h2>
+        <p>点选查看股票资料和 K 线，也可以在顶部搜索。</p>
+        <div>{stocks.map(stock => <button type="button" key={stock.symbol} onClick={() => onStock(stock)}>
+          <span><strong>{stock.name || stock.symbol}</strong><small>{stock.symbol}</small></span><ArrowUpRight size={15} />
+        </button>)}</div>
+      </section>
+      {loading && <p role="status" className="research-gathering">正在收集本轮分析资料…</p>}
       {!loading && <div className="research-explore"><h3>可以这样研究</h3>
         {explore.map(({ icon: Icon, title, detail, prompt }) => <button type="button" key={title} onClick={() => onPrompt(prompt)}>
           <span className="research-explore-icon"><Icon size={19} strokeWidth={1.7} /></span><span><strong>{title}</strong><small>{detail}</small></span><ArrowUpRight size={16} />
