@@ -2,7 +2,6 @@ import { LineChart, Users } from 'lucide-react'
 import type { AccountSummary, WatchlistRow } from '../api/client'
 import { tabClass } from '../components/workbenchStyles'
 import type { ResearchTab, RouteNavigate } from '../navigation'
-import { AgentTeamPage } from './AgentTeamPage'
 import { StockLabPage } from './StockLabPage'
 
 interface ResearchHubPageProps {
@@ -42,11 +41,6 @@ export function ResearchHubPage({
           </button>
         ))}
       </nav>
-      <div hidden={subTab !== 'team'}>
-        <AgentTeamPage active={active && subTab === 'team'} watchlistSymbols={watchlistSymbols}
-          onOpenStock={openStock} onNavigate={onNavigate} onChanged={onChanged}
-          accountScopedStockView={accountId !== undefined} />
-      </div>
       {active && subTab === 'stock' && <StockLabPage symbol={symbol} watchlist={watchlist}
         watchlistSymbols={watchlistSymbols} account={account} guardianAccountId={accountId}
         onSelectSymbol={openStock} onChanged={onChanged} onMonitorChanged={onMonitorChanged} />}

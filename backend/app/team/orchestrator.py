@@ -159,11 +159,12 @@ def _persist_message(
     tool_calls: list[dict[str, Any]] | None = None,
     cards: list[dict[str, Any]] | None = None,
     artifact: dict[str, Any] | None = None,
+    private_title: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     values = {"updated_at": func.now()}
     if role == "user":
         values["title"] = case(
-            (TeamSession.title == DEFAULT_TEAM_SESSION_TITLE, content[:24]),
+            (TeamSession.title == DEFAULT_TEAM_SESSION_TITLE, "账户研究" if private_title else content[:24]),
             else_=TeamSession.title,
         )
     # Serialize child writes against session deletion by updating the parent first.

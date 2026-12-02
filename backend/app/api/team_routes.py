@@ -5,7 +5,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, FiniteFloat, StringConstraints
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,8 @@ from app.team.orchestrator import (
     serialize_session,
     stream_team_chat,
 )
+from app.team.research_plan import CAPABILITIES
+from app.team.workspace import public_artifact, stream_workspace_chat
 
 
 team_router = APIRouter(prefix="/api/team", tags=["team"])
@@ -29,7 +31,13 @@ class TeamSessionCreate(BaseModel):
 
 
 class TeamChatRequest(BaseModel):
-    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+    workspace: bool = False
+    account_id: int | None = Field(default=None, gt=0)
+    artifact_id: int | None = Field(default=None, gt=0)
+    run_spec: dict[str, Any] | None = None
+    chart_context: dict[str, Any] | None = None
+    client_request_id: Annotated[str, StringConstraints(max_length=80, pattern=r"^[a-zA-Z0-9_-]*$")] = ""
 
 
 def _get_session_or_404(db: Session, session_id: int) -> TeamSession:
@@ -48,6 +56,11 @@ def get_roster(db: Session = Depends(get_db)) -> dict[str, Any]:
         "llm_reasoning_model": cfg["llm_reasoning_model"],
         "llm_configured": bool((cfg["llm_api_key"] or "").strip()),
     }
+
+
+@team_router.get("/research/capabilities")
+def research_capabilities() -> list[dict[str, Any]]:
+    return CAPABILITIES
 
 
 @team_router.get("/sessions")
@@ -75,7 +88,7 @@ def get_session(session_id: int, db: Session = Depends(get_db)) -> dict[str, Any
     return {
         "session": serialize_session(session),
         "messages": [serialize_message(message) for message in messages],
-        "artifacts": [serialize_artifact(artifact) for artifact in artifacts],
+        "artifacts": [public_artifact(serialize_artifact(artifact)) for artifact in artifacts],
     }
 
 
@@ -99,11 +112,35 @@ def chat(session_id: int, req: TeamChatRequest, db: Session = Depends(get_db)) -
 
     async def frames():
         with Session(bind=bind) as stream_db:
-            async for ev in stream_team_chat(stream_db, session_id, req.message):
-                yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
+            if req.workspace:
+                source = stream_workspace_chat(
+                    stream_db, session_id, req.message, account_id=req.account_id, artifact_id=req.artifact_id,
+                    run_spec=req.run_spec, chart_context=req.chart_context, client_request_id=req.client_request_id,
+                )
+            else:
+                source = stream_team_chat(stream_db, session_id, req.message)
+            async for ev in source:
+                yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False, allow_nan=False)}\n\n"
 
     return StreamingResponse(
         frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+class ConfirmResearchRequest(BaseModel):
+    account_id: int | None = Field(default=None, gt=0)
+    threshold: FiniteFloat | None = None
+    quantity: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
+    cost_price: FiniteFloat | None = Field(default=None, ge=0)
+
+
+@team_router.post("/sessions/{session_id}/research/{artifact_id}/confirm")
+def confirm_research(
+    session_id: int, artifact_id: int, req: ConfirmResearchRequest | None = None, db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.team.research_actions import confirm_research_artifact
+
+    changes = req.model_dump(exclude_unset=True, exclude={"account_id"}) if req else {}
+    return confirm_research_artifact(db, session_id, artifact_id, req.account_id if req else None, changes)

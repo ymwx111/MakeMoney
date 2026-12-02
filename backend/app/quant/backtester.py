@@ -60,6 +60,8 @@ def run_ashare_backtest(
     - Applies commission (min 5 CNY) + stamp duty on sells + slippage
     - Zero look-ahead bias: signals computed on day t-1 close, executed on day t open/close
     """
+    if strategy_id not in {strategy["id"] for strategy in STRATEGY_TEMPLATES}:
+        raise ValueError(f"未支持的策略编号：{strategy_id}")
     if df.empty or len(df) < 30:
         raise ValueError("历史 K 线数据不足（至少需要 30 个交易日）")
 

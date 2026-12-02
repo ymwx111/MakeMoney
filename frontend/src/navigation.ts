@@ -1,11 +1,12 @@
-import { Briefcase, LineChart, Radar, Settings, ShieldCheck } from 'lucide-react'
+import { Briefcase, LineChart, MessageCircle, Radar, Settings, ShieldCheck } from 'lucide-react'
 import type { TeamArtifact } from './api/client'
 
 export const NAV_ITEMS = [
-  { id: 'guardian-home', label: '持仓守护台', icon: ShieldCheck },
-  { id: 'monitor', label: '盘中哨兵与条件单', icon: Radar },
-  { id: 'research-hub', label: 'AI 投研与个股排雷', icon: LineChart },
-  { id: 'trade-desk', label: '账本与纪律复盘', icon: Briefcase },
+  { id: 'assistant', label: '投资助手', icon: MessageCircle },
+  { id: 'guardian-home', label: '我的持仓', icon: ShieldCheck },
+  { id: 'monitor', label: '盯盘提醒', icon: Radar },
+  { id: 'research-hub', label: '个股研究', icon: LineChart },
+  { id: 'trade-desk', label: '账本与复盘', icon: Briefcase },
   { id: 'settings', label: '系统设置', icon: Settings },
 ] as const
 

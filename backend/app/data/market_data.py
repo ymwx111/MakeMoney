@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import subprocess
+import sys
+import tempfile
 import time
 from concurrent.futures import Future
 from datetime import datetime, time as wall_time, timedelta, timezone
@@ -68,9 +72,10 @@ POPULAR_ASHARES: list[dict[str, str]] = [
 
 def normalize_symbol(symbol: str) -> str:
     s = symbol.strip().upper()
-    for prefix in ("SH", "SZ", "BJ", "SH.", "SZ.", "BJ."):
+    for prefix in ("SH.", "SZ.", "BJ.", "SH", "SZ", "BJ"):
         if s.startswith(prefix):
             s = s[len(prefix):]
+            break
     if "." in s:
         s = s.split(".")[0]
     return s.zfill(6) if s.isdigit() else s
@@ -78,6 +83,8 @@ def normalize_symbol(symbol: str) -> str:
 
 def to_baostock_code(symbol: str) -> str:
     code = normalize_symbol(symbol)
+    if code.startswith(("8", "4", "92")):
+        return f"bj.{code}"
     if code.startswith(("6", "9")):
         return f"sh.{code}"
     return f"sz.{code}"
@@ -85,10 +92,10 @@ def to_baostock_code(symbol: str) -> str:
 
 def to_tencent_code(symbol: str) -> str:
     code = normalize_symbol(symbol)
-    if code.startswith(("6", "9")):
-        return f"sh{code}"
     if code.startswith(("8", "4", "92")):
         return f"bj{code}"
+    if code.startswith(("6", "9")):
+        return f"sh{code}"
     return f"sz{code}"
 
 
@@ -191,10 +198,17 @@ def _read_cache(cache_name: str, ttl_seconds: int) -> Any | None:
 
 def _write_cache(cache_name: str, data: Any) -> None:
     p = CACHE_DIR / f"{cache_name}.json"
+    temp_path = None
     try:
-        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE_DIR, delete=False) as file:
+            temp_path = Path(file.name)
+            json.dump(data, file, ensure_ascii=False)
+        os.replace(temp_path, p)
     except Exception as exc:
         logger.warning("Cache write failed for %s: %s", cache_name, exc)
+    finally:
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
 
 
 def get_market_session_status() -> dict[str, str]:
@@ -642,15 +656,19 @@ class MarketDataService:
         if start_date:
             start_dt_clean = start_date.replace("-", "")
         else:
-            start_dt_clean = (market_now - timedelta(days=int(days * 1.6))).strftime("%Y%m%d")
+            anchor = datetime.strptime(end_dt_clean, "%Y%m%d") if end_date else market_now
+            start_dt_clean = (anchor - timedelta(days=int(days * 1.6))).strftime("%Y%m%d")
 
-        cache_key = f"kline_{code}_{start_dt_clean}_{end_dt_clean}"
+        # v2 keeps the provider and uses shares for both providers.
+        cache_key = f"kline_v2_{code}_{start_dt_clean}_{end_dt_clean}"
         if end_dt_clean >= market_date and market_now.time() >= wall_time(15):
             # The last bar in the intraday cache may still be incomplete.
             cache_key += "_closed"
         cached = _read_cache(cache_key, ttl_seconds=1800)
-        if cached:
-            return pd.DataFrame(cached)
+        if isinstance(cached, dict) and cached.get("rows"):
+            df = pd.DataFrame(cached["rows"])
+            df.attrs.update(cached["metadata"])
+            return df
 
         df = pd.DataFrame()
         # 1) Try AKShare
@@ -673,49 +691,38 @@ class MarketDataService:
                         "high": pd.to_numeric(raw["最高"], errors="coerce"),
                         "low": pd.to_numeric(raw["最低"], errors="coerce"),
                         "close": pd.to_numeric(raw["收盘"], errors="coerce"),
-                        "volume": pd.to_numeric(raw["成交量"], errors="coerce"),
+                        "volume": pd.to_numeric(raw["成交量"], errors="coerce") * 100,
                         "amount": pd.to_numeric(raw["成交额"], errors="coerce"),
                         "pct_chg": pd.to_numeric(raw["涨跌幅"], errors="coerce"),
                         "turnover": pd.to_numeric(raw["换手率"], errors="coerce"),
                     }
                 ).dropna(subset=["close"]).reset_index(drop=True)
+                df.attrs["source"] = "AKShare / 东方财富"
         except Exception as exc:
             logger.warning("AKShare daily kline failed for %s: %s", code, exc)
 
-        # 2) Fallback to BaoStock (very reliable for A-share historical qfq)
+        # Isolate the SDK's global socket from concurrent requests and enforce a deadline.
         if df.empty:
             try:
-                import baostock as bs
-
-                lg = bs.login()
-                if lg.error_code == "0":
-                    s_fmt = f"{start_dt_clean[:4]}-{start_dt_clean[4:6]}-{start_dt_clean[6:8]}"
-                    e_fmt = f"{end_dt_clean[:4]}-{end_dt_clean[4:6]}-{end_dt_clean[6:8]}"
-                    rs = bs.query_history_k_data_plus(
-                        to_baostock_code(code),
-                        "date,open,high,low,close,volume,amount,pctChg,turn",
-                        start_date=s_fmt,
-                        end_date=e_fmt,
-                        frequency="d",
-                        adjustflag="2",  # 前复权
-                    )
-                    rows = []
-                    while rs.error_code == "0" and rs.next():
-                        rows.append(rs.get_row_data())
-                    bs.logout()
-                    if rows:
-                        raw = pd.DataFrame(
-                            rows,
-                            columns=["date", "open", "high", "low", "close", "volume", "amount", "pct_chg", "turnover"],
-                        )
-                        for col in ["open", "high", "low", "close", "volume", "amount", "pct_chg", "turnover"]:
-                            raw[col] = pd.to_numeric(raw[col], errors="coerce")
-                        df = raw.dropna(subset=["close"]).reset_index(drop=True)
+                process = subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("baostock_history.py")),
+                     to_baostock_code(code), start_dt_clean, end_dt_clean],
+                    capture_output=True, timeout=12, check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                rows = json.loads(process.stdout)
+                if rows:
+                    raw = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close",
+                                                      "volume", "amount", "pct_chg", "turnover"])
+                    for col in raw.columns.drop("date"):
+                        raw[col] = pd.to_numeric(raw[col], errors="coerce")
+                    df = raw.dropna(subset=["close"]).reset_index(drop=True)
+                    df.attrs["source"] = "BaoStock"
             except Exception as exc:
                 logger.warning("BaoStock daily kline fallback failed for %s: %s", code, exc)
 
         if not df.empty:
-            _write_cache(cache_key, df.to_dict(orient="records"))
+            df.attrs.update(adjustment="qfq", volume_unit="股", as_of=market_now.isoformat())
+            _write_cache(cache_key, {"metadata": df.attrs, "rows": df.to_dict(orient="records")})
         return df
 
     def get_stock_news(self, symbol: str, limit: int = 8) -> list[dict[str, Any]]:

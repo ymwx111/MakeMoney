@@ -3,10 +3,11 @@ import { ShieldAlert, TrendingUp } from 'lucide-react'
 import { api, type ExecutionStatus, type GuardianAccount, type GuardianOverview, type MonitorStatus, type WatchlistRow } from './api/client'
 import { StockSearchSelect } from './components/StockSearchSelect'
 import { ToastProvider } from './components/Toast'
-import { NAV_ITEMS, type RouteNavigate, type WorkbenchTab, type MonitorTab, type ResearchTab, type TradeDeskTab } from './navigation'
+import { NAV_ITEMS, type RouteNavigate, type WorkbenchTab, type MonitorTab, type TradeDeskTab } from './navigation'
 import { GuardianHomePage } from './pages/GuardianHomePage'
 import { MonitorPage } from './pages/MonitorPage'
 import { ResearchHubPage } from './pages/ResearchHubPage'
+import { AgentTeamPage } from './pages/AgentTeamPage'
 
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(module => ({ default: module.SettingsPage })))
 const TradeDeskPage = lazy(() => import('./pages/TradeDeskPage').then(module => ({ default: module.TradeDeskPage })))
@@ -16,8 +17,7 @@ export default function App() {
 }
 
 function Workbench() {
-  const [activeTab, setActiveTab] = useState<WorkbenchTab>('guardian-home')
-  const [researchSubTab, setResearchSubTab] = useState<ResearchTab>('team')
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>('assistant')
   const [monitorSubTab, setMonitorSubTab] = useState<MonitorTab>('rules')
   const [tradeDeskSubTab, setTradeDeskSubTab] = useState<TradeDeskTab>('ledger')
   const [symbol, setSymbol] = useState('600519')
@@ -115,10 +115,9 @@ function Workbench() {
   const navigate: RouteNavigate = useCallback(intent => {
     if (intent.accountId != null) setAccountId(intent.accountId)
     if (intent.symbol) setSymbol(intent.symbol)
-    if (intent.researchSubTab) setResearchSubTab(intent.researchSubTab)
     if (intent.monitorSubTab) setMonitorSubTab(intent.monitorSubTab)
     if (intent.tradeDeskSubTab) setTradeDeskSubTab(intent.tradeDeskSubTab)
-    setActiveTab(intent.tab)
+    setActiveTab(intent.tab === 'research-hub' && intent.researchSubTab === 'team' ? 'assistant' : intent.tab)
   }, [])
 
   const unreadCount = monitorStatus?.unread_alerts_count ?? 0
@@ -132,10 +131,18 @@ function Workbench() {
     : '宿主在线 · 哨兵可达'
   const warning = execution?.is_halted || health === 'offline' || !execution || monitorEnabled !== true || !monitorStatus || monitorHost?.status !== 'OK'
   const selectedNav = NAV_ITEMS.find(item => item.id === activeTab)
+  const assistantActive = activeTab === 'assistant'
+  const executionLink = (
+    <button type="button" onClick={() => navigate({ tab: 'settings' })} title="查看宿主与实盘执行状态"
+      className={`col-start-2 row-start-1 flex max-w-[42vw] cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-xs md:max-w-none ${warning ? 'border-amber-200 bg-amber-50 text-amber-950' : 'border-zinc-200 bg-slate-50 text-zinc-700'}`}>
+      {execution?.is_halted ? <ShieldAlert size={14} className="shrink-0" aria-hidden="true" /> : <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${warning ? 'bg-amber-600' : 'bg-[#1D4ED8]'}`} />}
+      {heartbeatLabel}
+    </button>
+  )
 
   return (
     <div className="flex min-h-[100dvh] bg-[#F8FAFC] text-[#18181B]">
-      <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex">
+      {!assistantActive && <aside className="sticky top-0 hidden h-[100dvh] w-56 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex">
         <div className="flex h-14 items-center gap-2.5 border-b border-zinc-200 px-5">
           <div className="flex size-7 items-center justify-center rounded-lg bg-[#1D4ED8] text-white"><TrendingUp size={16} aria-hidden="true" /></div>
           <div>
@@ -152,10 +159,16 @@ function Workbench() {
             </button>
           ))}
         </nav>
-      </aside>
+      </aside>}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header role="banner" className="sticky top-0 z-10 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-zinc-200 bg-white px-3 py-2 sm:px-5 md:flex md:h-14 md:gap-4 md:py-0">
+        <div hidden={!assistantActive}>
+          <AgentTeamPage active={assistantActive} accounts={accounts} unreadAlerts={unreadCount} statusControl={executionLink}
+            watchlistSymbols={watchlistSymbols}
+            onOpenStock={next => navigate({ tab: 'research-hub', researchSubTab: 'stock', symbol: next })}
+            onNavigate={navigate} onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} onAccountsChanged={refreshAccounts} />
+        </div>
+        {!assistantActive && <header role="banner" className="sticky top-0 z-10 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-zinc-200 bg-white px-3 py-2 sm:px-5 md:flex md:h-14 md:gap-4 md:py-0">
           <select value={activeTab} aria-label="工作台导航" onChange={event => navigate({ tab: event.target.value as WorkbenchTab })}
             className="min-h-9 w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-[#1D4ED8] md:hidden">
             {NAV_ITEMS.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
@@ -165,21 +178,17 @@ function Workbench() {
             <StockSearchSelect placeholder="快查 A 股代码或简称"
               onSelect={stock => navigate({ tab: 'research-hub', researchSubTab: 'stock', symbol: stock.symbol })} />
           </div>
-          <button type="button" onClick={() => navigate({ tab: 'settings' })} title="查看宿主与实盘执行状态"
-            className={`col-start-2 row-start-1 flex max-w-[42vw] cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-xs md:max-w-none ${warning ? 'border-amber-200 bg-amber-50 text-amber-950' : 'border-zinc-200 bg-slate-50 text-zinc-700'}`}>
-            {execution?.is_halted ? <ShieldAlert size={14} className="shrink-0" aria-hidden="true" /> : <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${warning ? 'bg-amber-600' : 'bg-[#1D4ED8]'}`} />}
-            {heartbeatLabel}
-          </button>
-        </header>
+          {executionLink}
+        </header>}
 
-        <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-3 sm:p-5 md:p-6">
+        {!assistantActive && <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-3 sm:p-5 md:p-6">
           {activeTab === 'guardian-home' && <GuardianHomePage key={accountId ?? 'default'} accounts={accounts} accountId={accountId} accountsError={accountsError}
             execution={execution} onAccountChange={setAccountId} onNavigate={navigate} onRefreshAccounts={refreshAccounts}
             onExecutionChanged={refreshStatus} onHostStatus={setMonitorHost} />}
           {activeTab === 'monitor' && <MonitorPage key={monitorSubTab} initialTab={monitorSubTab} status={monitorStatus} monitorHost={monitorHost}
             automationEnabled={monitorEnabled} onChanged={refreshStatus} onNavigate={navigate} />}
           <div hidden={activeTab !== 'research-hub'}>
-            <ResearchHubPage active={activeTab === 'research-hub'} subTab={researchSubTab} symbol={symbol} accountId={accountId}
+            <ResearchHubPage active={activeTab === 'research-hub'} subTab="stock" symbol={symbol} accountId={accountId}
               watchlist={watchlist} watchlistSymbols={watchlistSymbols} onNavigate={navigate} onChanged={refreshWatchlist} onMonitorChanged={refreshStatus} />
           </div>
           {activeTab === 'trade-desk' && <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在打开账本…</p>}>
@@ -188,7 +197,7 @@ function Workbench() {
           {activeTab === 'settings' && <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在打开设置…</p>}>
             <SettingsPage onSaved={() => void refreshAutomation()} onExecutionChanged={refreshStatus} />
           </Suspense>}
-        </main>
+        </main>}
       </div>
     </div>
   )

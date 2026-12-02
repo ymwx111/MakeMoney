@@ -120,6 +120,8 @@ def _is_sensitive_write(request: Request) -> bool:
     root_path = request.scope.get("root_path", "")
     if root_path and path.startswith(f"{root_path}/"):
         path = path[len(root_path):]
+    if re.fullmatch(r"/api/team/sessions/\d+/research/\d+/confirm", path):
+        return True
     return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _SENSITIVE_PATHS)
 
 

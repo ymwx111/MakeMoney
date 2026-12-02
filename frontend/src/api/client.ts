@@ -169,6 +169,8 @@ export interface TeamToolCall {
   tool: string
   args: Record<string, any>
   summary: string
+  turn_id?: number
+  account_id?: number | null
 }
 
 export interface TeamCard {
@@ -207,6 +209,22 @@ export interface TeamSessionDetail {
   session: TeamSession
   messages: TeamMessage[]
   artifacts: TeamArtifact[]
+}
+
+export interface ChartContext {
+  start_date?: string
+  end_date?: string
+  date?: string
+  metric?: string
+}
+
+export interface TeamChatOptions {
+  workspace?: boolean
+  account_id?: number
+  artifact_id?: number
+  chart_context?: ChartContext
+  run_spec?: Record<string, unknown>
+  client_request_id?: string
 }
 
 export type ExecutionMode = 'NOTIFY_ONLY' | 'PAPER_AUTO'
@@ -746,11 +764,12 @@ export async function streamTeamChat(
   message: string,
   onEvent: (event: string, data: any) => void,
   signal?: AbortSignal,
+  options?: TeamChatOptions,
 ): Promise<void> {
   const res = await localFetch(`/api/team/sessions/${sessionId}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, ...options }),
     signal,
   })
   if (!res.ok) throw await requestError(res)
@@ -791,6 +810,11 @@ export async function streamTeamChat(
 }
 
 export const api = {
+  confirmResearchAction: (sessionId: number, artifactId: number, input?: Record<string, unknown>) =>
+    request<{ rule_id?: number; holding_id?: number; account_id?: number; message?: string }>(
+      `/api/team/sessions/${sessionId}/research/${artifactId}/confirm`,
+      { method: 'POST', body: JSON.stringify(input ?? {}) },
+    ),
   getHealth: (signal?: AbortSignal) => request<{ status: string; service: string }>('/health', { signal }),
   getDashboard: () => request<DashboardData>('/api/dashboard'),
   runDailyAnalysis: () => request<any>('/api/scheduler/run-daily', { method: 'POST' }),
