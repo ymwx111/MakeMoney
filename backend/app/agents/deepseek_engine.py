@@ -49,6 +49,16 @@ def _extract_json(text: str) -> dict[str, Any]:
     return {}
 
 
+def _to_clean_text(val: Any, default: str = "") -> str:
+    if isinstance(val, list):
+        items = [item.strip() for item in val if isinstance(item, str) and item.strip()]
+        return "\n".join(
+            item if re.match(r"^\d+[.)、．）]", item) else f"{index}. {item}"
+            for index, item in enumerate(items, start=1)
+        ) or default
+    return (val.strip() or default) if isinstance(val, str) else default
+
+
 def _build_client(cfg: dict[str, Any]) -> OpenAI | None:
     api_key = (cfg.get("llm_api_key") or "").strip()
     if not api_key:
@@ -201,9 +211,9 @@ def analyze_stock_with_agents(
         raw = _chat(client, fast_model, sys_p, f"请分析以下A股标的：\n{data_context}")
         parsed = _extract_json(raw)
         return {
-            "technical_summary": parsed.get("technical_summary", raw[:300]),
-            "fundamental_summary": parsed.get("fundamental_summary", "基于当前公开估值与市值快照评估。"),
-            "sentiment_summary": parsed.get("sentiment_summary", "基于近期资讯与换手活跃度评估。"),
+            "technical_summary": _to_clean_text(parsed.get("technical_summary"), raw[:300]),
+            "fundamental_summary": _to_clean_text(parsed.get("fundamental_summary"), "基于当前公开估值与市值快照评估。"),
+            "sentiment_summary": _to_clean_text(parsed.get("sentiment_summary"), "基于近期资讯与换手活跃度评估。"),
         }
 
     def debate_node(state: ResearchState) -> ResearchState:
@@ -221,8 +231,8 @@ def analyze_stock_with_agents(
         raw = _chat(client, fast_model, sys_p, prompt)
         parsed = _extract_json(raw)
         return {
-            "bull_thesis": parsed.get("bull_thesis", raw[:300]),
-            "bear_thesis": parsed.get("bear_thesis", "需防范大盘系统性回撤与量能衰减风险。"),
+            "bull_thesis": _to_clean_text(parsed.get("bull_thesis"), raw[:300]),
+            "bear_thesis": _to_clean_text(parsed.get("bear_thesis"), "需防范大盘系统性回撤与量能衰减风险。"),
         }
 
     def verdict_node(state: ResearchState) -> ResearchState:
@@ -281,13 +291,13 @@ def analyze_stock_with_agents(
         fj = result_state.get("final_json") or {}
         close = float(indicators.get("close") or spot_info.get("price") or 0)
         return {
-            "technical_summary": str(result_state.get("technical_summary", "")),
-            "fundamental_summary": str(result_state.get("fundamental_summary", "")),
-            "sentiment_summary": str(result_state.get("sentiment_summary", "")),
-            "bull_thesis": str(result_state.get("bull_thesis", "")),
-            "bear_thesis": str(result_state.get("bear_thesis", "")),
-            "final_verdict": str(fj.get("final_verdict", "已完成多智能体投研分析。")),
-            "risk_warnings": str(fj.get("risk_warnings", "请结合自身风险承受能力审慎决策。")),
+            "technical_summary": result_state.get("technical_summary", ""),
+            "fundamental_summary": result_state.get("fundamental_summary", ""),
+            "sentiment_summary": result_state.get("sentiment_summary", ""),
+            "bull_thesis": result_state.get("bull_thesis", ""),
+            "bear_thesis": result_state.get("bear_thesis", ""),
+            "final_verdict": _to_clean_text(fj.get("final_verdict"), "已完成多智能体投研分析。"),
+            "risk_warnings": _to_clean_text(fj.get("risk_warnings"), "请结合自身风险承受能力审慎决策。"),
             "rating": str(fj.get("rating", "HOLD")).upper(),
             "confidence": int(fj.get("confidence", 70)),
             "score": int(fj.get("score", 60)),

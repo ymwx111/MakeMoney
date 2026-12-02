@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
-from typing import Any
+from threading import Lock
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -50,6 +52,7 @@ from app.quant.screener import (
 from app.scheduler.jobs import run_daily_watchlist_analysis
 
 router = APIRouter(prefix="/api")
+_trade_execution_lock = Lock()
 
 
 # ---------- Pydantic Schemas ----------
@@ -101,7 +104,16 @@ class CreateProposalRequest(BaseModel):
 class ConfirmProposalRequest(BaseModel):
     price: float | None = None
     quantity: int | None = None
-    note: str = ""
+    note: str | None = ""
+
+
+class DirectTradeRequest(BaseModel):
+    symbol: str
+    name: str = ""
+    side: Literal["BUY", "SELL"]
+    price: float = Field(gt=0, allow_inf_nan=False)
+    quantity: int = Field(gt=0)
+    rationale: str = ""
 
 
 class RejectProposalRequest(BaseModel):
@@ -127,6 +139,10 @@ class SettingsUpdateRequest(BaseModel):
     block_st_stocks: bool | None = None
     webhook_url: str | None = None
     webhook_type: str | None = None
+    monitor_enabled: bool | None = None
+    briefing_enabled: bool | None = None
+    qmt_enabled: bool | None = None
+    qmt_gateway_url: str | None = None
 
 
 # ---------- Helper Serializers ----------
@@ -559,18 +575,18 @@ def run_screener(req: ScreenerRunRequest, db: Session = Depends(get_db)) -> dict
 @router.get("/recommendations")
 def list_recommendations(db: Session = Depends(get_db)) -> dict[str, Any]:
     rows = db.query(RecommendationRecord).order_by(desc(RecommendationRecord.id)).limit(100).all()
-    evaluated = [r for r in rows if r.current_return_pct is not None]
-    wins = [r for r in evaluated if (r.current_return_pct or 0) > 0]
-    avg_ret = (
-        round(sum(r.current_return_pct or 0 for r in evaluated) / len(evaluated), 2)
-        if evaluated
-        else 0.0
-    )
+    evaluated = [
+        r.current_return_pct if r.current_return_pct is not None else r.return_t1
+        for r in rows if r.return_t1 is not None
+    ]
+    wins = [ret for ret in evaluated if ret > 0]
+    avg_ret = round(sum(evaluated) / len(evaluated), 2) if evaluated else 0.0
     win_rate = round(len(wins) / len(evaluated) * 100.0, 1) if evaluated else 0.0
 
     return {
         "stats": {
             "total_count": len(rows),
+            "evaluated_after_t1": len(evaluated),
             "win_rate_pct": win_rate,
             "avg_return_pct": avg_ret,
         },
@@ -663,7 +679,28 @@ def execute_backtest(req: BacktestRequest, db: Session = Depends(get_db)) -> dic
         "id": run.id,
         **result,
         "strategy_name": run.strategy_name,
+        "params": req.params,
         "ai_diagnosis": diagnosis,
+    }
+
+
+def _backtest_run_summary(run: BacktestRun) -> dict[str, Any]:
+    return {
+        "strategy_id": run.strategy_id,
+        "symbol": run.symbol,
+        "stock_name": run.stock_name,
+        "start_date": run.start_date,
+        "end_date": run.end_date,
+        "initial_capital": run.initial_capital,
+        "total_return_pct": run.total_return_pct,
+        "annual_return_pct": run.annual_return_pct,
+        "benchmark_return_pct": run.benchmark_return_pct,
+        "max_drawdown_pct": run.max_drawdown_pct,
+        "sharpe_ratio": run.sharpe_ratio,
+        "win_rate_pct": run.win_rate_pct,
+        "profit_loss_ratio": run.profit_loss_ratio,
+        "total_trades": run.total_trades,
+        "trades": json.loads(run.trades_json or "[]"),
     }
 
 
@@ -674,29 +711,27 @@ def list_backtest_runs(db: Session = Depends(get_db)) -> dict[str, Any]:
         "items": [
             {
                 "id": r.id,
-                "strategy_id": r.strategy_id,
+                **_backtest_run_summary(r),
                 "strategy_name": r.strategy_name,
-                "symbol": r.symbol,
-                "stock_name": r.stock_name,
-                "start_date": r.start_date,
-                "end_date": r.end_date,
-                "initial_capital": r.initial_capital,
-                "total_return_pct": r.total_return_pct,
-                "annual_return_pct": r.annual_return_pct,
-                "benchmark_return_pct": r.benchmark_return_pct,
-                "max_drawdown_pct": r.max_drawdown_pct,
-                "sharpe_ratio": r.sharpe_ratio,
-                "win_rate_pct": r.win_rate_pct,
-                "profit_loss_ratio": r.profit_loss_ratio,
-                "total_trades": r.total_trades,
+                "params": json.loads(r.params_json or "{}"),
                 "equity_curve": json.loads(r.equity_curve_json or "[]"),
-                "trades": json.loads(r.trades_json or "[]"),
                 "ai_diagnosis": r.ai_diagnosis,
                 "created_at": r.created_at.isoformat() if r.created_at else "",
             }
             for r in runs
         ]
     }
+
+
+@router.post("/strategies/runs/{run_id}/diagnose")
+def diagnose_backtest_run(run_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    run = db.get(BacktestRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="回测记录不存在")
+    diagnosis = diagnose_backtest_with_ai(db, _backtest_run_summary(run))
+    run.ai_diagnosis = diagnosis
+    db.commit()
+    return {"id": run_id, "ai_diagnosis": diagnosis}
 
 
 # ---------- 5. Trade Desk (Human-in-the-loop) ----------
@@ -729,6 +764,42 @@ def get_trades_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             for o in orders
         ],
     }
+
+
+@router.post("/trades/direct")
+def execute_direct_trade(req: DirectTradeRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    code = normalize_symbol(req.symbol)
+    if len(code) != 6 or not code.isascii() or not code.isdigit():
+        raise HTTPException(status_code=400, detail="请输入有效的 A 股代码")
+    spot = market_data.get_stock_info(code)
+    name = spot.get("name")
+    if not name or name == code:
+        name = req.name or code
+    with _trade_execution_lock:
+        paper_broker.refresh_t1_availability(db)
+        risk = evaluate_trade_risk(
+            db, code, name, req.side, req.price, req.quantity, change_pct=spot.get("change_pct")
+        )
+        if not risk["risk_passed"]:
+            return {"executed": False, "risk": risk}
+
+        try:
+            order = paper_broker.execute_order(
+                db=db,
+                symbol=code,
+                name=name,
+                side=req.side,
+                quantity=req.quantity,
+                price=req.price,
+                note=req.rationale or "模拟盘手动下单",
+            )
+        except ValueError as exc:
+            risk["risk_passed"] = False
+            risk["risk_level"] = "BLOCK"
+            risk["checks"].append({"rule": "成交校验", "status": "BLOCK", "detail": str(exc)})
+            return {"executed": False, "risk": risk}
+
+        return {"executed": True, "order_id": order.id, "risk": risk, "account": _build_account_summary(db)}
 
 
 @router.post("/trades/proposals")
@@ -772,33 +843,37 @@ def confirm_trade_proposal(
     req: ConfirmProposalRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    prop = db.get(TradeProposal, proposal_id)
-    if not prop:
-        raise HTTPException(status_code=404, detail="交易提案不存在")
-    if prop.status != "PENDING":
-        raise HTTPException(status_code=400, detail=f"该提案当前状态为 {prop.status}，无法重复执行")
+    with _trade_execution_lock:
+        prop = db.get(TradeProposal, proposal_id)
+        if not prop:
+            raise HTTPException(status_code=404, detail="交易提案不存在")
+        if prop.status != "PENDING":
+            raise HTTPException(status_code=400, detail=f"该提案当前状态为 {prop.status}，无法重复执行")
 
-    exec_price = float(req.price if req.price is not None else prop.suggested_price)
-    exec_qty = int(req.quantity if req.quantity is not None else prop.suggested_quantity)
-    try:
-        order = paper_broker.execute_order(
-            db=db,
-            symbol=prop.symbol,
-            name=prop.name,
-            side=prop.side,
-            quantity=exec_qty,
-            price=exec_price,
-            proposal_id=prop.id,
-            note=req.note or "人工确认执行",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        exec_price = float(req.price if req.price is not None else prop.suggested_price)
+        exec_qty = int(req.quantity if req.quantity is not None else prop.suggested_quantity)
+        if not math.isfinite(exec_price) or exec_price <= 0 or exec_qty <= 0:
+            raise HTTPException(status_code=400, detail="成交价格和股数必须大于零")
+        order_note = (req.note or "").strip() or prop.rationale or "人工确认执行"
+        try:
+            order = paper_broker.execute_order(
+                db=db,
+                symbol=prop.symbol,
+                name=prop.name,
+                side=prop.side,
+                quantity=exec_qty,
+                price=exec_price,
+                proposal_id=prop.id,
+                note=order_note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
-    return {
-        "ok": True,
-        "order_id": order.id,
-        "account": _build_account_summary(db),
-    }
+        return {
+            "ok": True,
+            "order_id": order.id,
+            "account": _build_account_summary(db),
+        }
 
 
 @router.post("/trades/proposals/{proposal_id}/reject")
@@ -807,29 +882,34 @@ def reject_trade_proposal(
     req: RejectProposalRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    prop = db.get(TradeProposal, proposal_id)
-    if not prop:
-        raise HTTPException(status_code=404, detail="交易提案不存在")
-    prop.status = "REJECTED"
-    prop.human_note = req.reason
-    prop.resolved_at = datetime.now()
-    db.commit()
+    with _trade_execution_lock:
+        prop = db.get(TradeProposal, proposal_id)
+        if not prop:
+            raise HTTPException(status_code=404, detail="交易提案不存在")
+        if prop.status not in ("PENDING", "REJECTED"):
+            raise HTTPException(status_code=400, detail=f"该提案当前状态为 {prop.status}，无法忽略")
+        if prop.status == "PENDING":
+            prop.status = "REJECTED"
+            prop.human_note = req.reason
+            prop.resolved_at = datetime.now()
+            db.commit()
     return {"ok": True}
 
 
 @router.post("/trades/account/reset")
 def reset_account(req: ResetAccountRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    db.query(Position).delete()
-    db.query(TradeOrder).delete()
-    acc = db.get(AccountState, 1)
-    if acc:
-        acc.initial_capital = req.initial_capital
-        acc.cash = req.initial_capital
-        acc.realized_pnl = 0.0
-    else:
-        db.add(AccountState(id=1, initial_capital=req.initial_capital, cash=req.initial_capital))
-    db.commit()
-    return {"ok": True, "account": _build_account_summary(db)}
+    with _trade_execution_lock:
+        db.query(Position).delete()
+        db.query(TradeOrder).delete()
+        acc = db.get(AccountState, 1)
+        if acc:
+            acc.initial_capital = req.initial_capital
+            acc.cash = req.initial_capital
+            acc.realized_pnl = 0.0
+        else:
+            db.add(AccountState(id=1, initial_capital=req.initial_capital, cash=req.initial_capital))
+        db.commit()
+        return {"ok": True, "account": _build_account_summary(db)}
 
 
 # ---------- 6. Settings & DeepSeek Test ----------

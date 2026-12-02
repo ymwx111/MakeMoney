@@ -6,7 +6,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.monitor_routes import monitor_router
+from app.api.platform_routes import platform_router
 from app.api.routes import router as api_router
+from app.api.team_routes import team_router
 from app.core.database import SessionLocal, init_db
 from app.models.entities import AccountState, WatchlistItem
 from app.scheduler.jobs import start_scheduler
@@ -62,6 +65,9 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+app.include_router(team_router)
+app.include_router(monitor_router)
+app.include_router(platform_router)
 
 
 @app.get("/health")

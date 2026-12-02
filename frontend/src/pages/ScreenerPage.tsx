@@ -1,22 +1,40 @@
 import { useEffect, useState } from 'react'
-import { Filter, Sparkles, RefreshCw, ArrowUpRight, Plus } from 'lucide-react'
+import { Filter, Sparkles, RefreshCw, ArrowUpRight, Plus, Check } from 'lucide-react'
 import { api, fmtPct, pctClass } from '../api/client'
+import { useToast } from '../components/Toast'
 
 interface Props {
   onOpenStock: (symbol: string) => void
-  onChanged: () => void
+  onChanged: () => Promise<void>
+  watchlistSymbols: Set<string>
 }
 
-export function ScreenerPage({ onOpenStock, onChanged }: Props) {
+const screenerStorageKey = 'makemoney_screener_state_v1'
+const initialScreenerState = { selectedPreset: 'value_quality', candidates: [] as any[], aiPicks: [] as any[] }
+
+function loadScreenerState(): typeof initialScreenerState {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(screenerStorageKey) ?? 'null')
+    if (typeof saved?.selectedPreset === 'string' && Array.isArray(saved.candidates) && Array.isArray(saved.aiPicks)) {
+      return saved
+    }
+  } catch {
+    // Keep the screener usable if session storage is unavailable or unreadable.
+  }
+  return initialScreenerState
+}
+
+export function ScreenerPage({ onOpenStock, onChanged, watchlistSymbols }: Props) {
+  const { showToast } = useToast()
   const [presets, setPresets] = useState<any[]>([])
-  const [selectedPreset, setSelectedPreset] = useState<string>('value_quality')
+  const [screenerState, setScreenerState] = useState(loadScreenerState)
+  const { selectedPreset, candidates, aiPicks } = screenerState
   const [useAi, setUseAi] = useState(true)
   const [running, setRunning] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [aiPicks, setAiPicks] = useState<any[]>([])
-  const [candidates, setCandidates] = useState<any[]>([])
+  const [addingWatch, setAddingWatch] = useState<string | null>(null)
   const [recData, setRecData] = useState<{ stats: any; items: any[] }>({
-    stats: { total_count: 0, win_rate_pct: 0, avg_return_pct: 0 },
+    stats: { total_count: 0, evaluated_after_t1: 0, win_rate_pct: 0, avg_return_pct: 0 },
     items: [],
   })
 
@@ -30,6 +48,14 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
     loadBase()
   }, [])
 
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(screenerStorageKey, JSON.stringify(screenerState))
+    } catch {
+      // Results are still available in the current view.
+    }
+  }, [screenerState])
+
   const handleRunScreener = async () => {
     setRunning(true)
     try {
@@ -40,12 +66,15 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
         save_recommendations: useAi,
         top_n: 5,
       })
-      setCandidates(res.quant_candidates || [])
-      setAiPicks(res.ai_picks || [])
+      setScreenerState((current) => ({
+        ...current,
+        candidates: res.quant_candidates || [],
+        aiPicks: res.ai_picks || [],
+      }))
       const r = await api.getRecommendations()
       setRecData(r)
-    } catch (e: any) {
-      alert(e.message)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '运行智能选股失败', 'error')
     } finally {
       setRunning(false)
     }
@@ -63,9 +92,16 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
   }
 
   const handleAddWatch = async (symbol: string, name: string) => {
-    await api.addWatchlist({ symbol, name })
-    onChanged()
-    alert(`已将 ${name}(${symbol}) 加入自选股`)
+    setAddingWatch(symbol)
+    try {
+      await api.addWatchlist({ symbol, name })
+      await onChanged()
+      showToast(`已将 ${name}（${symbol}）加入自选股`, 'success')
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '加入自选股失败', 'error')
+    } finally {
+      setAddingWatch(null)
+    }
   }
 
   return (
@@ -92,7 +128,7 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
         {presets.map((p) => (
           <button
             key={p.id}
-            onClick={() => setSelectedPreset(p.id)}
+            onClick={() => setScreenerState((current) => ({ ...current, selectedPreset: p.id }))}
             className={`rounded-xl border p-4 text-left transition ${
               selectedPreset === p.id
                 ? 'border-[#1D4ED8] bg-blue-50/40 ring-1 ring-[#1D4ED8]'
@@ -149,9 +185,18 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleAddWatch(pick.symbol, pick.name)}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs text-zinc-700 hover:bg-zinc-50"
+                      disabled={watchlistSymbols.has(pick.symbol) || addingWatch !== null}
+                      className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs ${
+                        watchlistSymbols.has(pick.symbol)
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                          : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 disabled:opacity-60'
+                      }`}
                     >
-                      <Plus className="h-3 w-3" /> 自选
+                      {watchlistSymbols.has(pick.symbol) ? (
+                        <><Check className="h-3 w-3" aria-hidden="true" /> 已在自选</>
+                      ) : (
+                        <><Plus className="h-3 w-3" aria-hidden="true" /> {addingWatch === pick.symbol ? '添加中…' : '自选'}</>
+                      )}
                     </button>
                     <button
                       onClick={() => onOpenStock(pick.symbol)}
@@ -226,9 +271,13 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
           <div>
             <h2 className="text-sm font-semibold text-zinc-900">历史荐股真实胜率追踪</h2>
             <p className="text-xs text-zinc-500">
-              累计推荐 <strong className="font-num text-zinc-800">{recData.stats.total_count}</strong> 次 ·
-              当前胜率 <strong className="font-num text-red-600">{recData.stats.win_rate_pct}%</strong> ·
-              平均区间收益 <strong className={`font-num ${pctClass(recData.stats.avg_return_pct)}`}>{fmtPct(recData.stats.avg_return_pct)}</strong>
+              累计推荐 <strong className="font-num text-zinc-800">{recData.stats.total_count}</strong> 次 ·{' '}
+              {recData.stats.evaluated_after_t1 > 0 ? (
+                <>
+                  胜率：<strong className="font-num text-zinc-800">{recData.stats.win_rate_pct}%</strong> ·{' '}
+                  平均区间收益 <strong className={`font-num ${pctClass(recData.stats.avg_return_pct)}`}>{fmtPct(recData.stats.avg_return_pct)}</strong>
+                </>
+              ) : '胜率：待次日收盘统计'}
             </p>
           </div>
           <button
@@ -248,6 +297,8 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
                 <th className="px-4 py-2.5">推荐日期</th>
                 <th className="px-3 py-2.5">标的</th>
                 <th className="px-3 py-2.5">策略主题</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">AI评分</th>
+                <th className="px-3 py-2.5">推荐理由</th>
                 <th className="px-3 py-2.5 text-right">推荐价</th>
                 <th className="px-3 py-2.5 text-right">最新价</th>
                 <th className="px-3 py-2.5 text-right">T+1</th>
@@ -259,7 +310,7 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
             <tbody className="divide-y divide-zinc-100">
               {recData.items.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-zinc-400">
+                  <td colSpan={11} className="py-8 text-center text-zinc-400">
                     暂无历史推荐记录，点击上方“执行两阶段智能选股”即可开始自动追踪胜率
                   </td>
                 </tr>
@@ -276,15 +327,23 @@ export function ScreenerPage({ onOpenStock, onChanged }: Props) {
                       </button>
                     </td>
                     <td className="px-3 py-2.5 text-zinc-600">{item.strategy_tag}</td>
+                    <td className="font-num px-3 py-2.5 text-right font-semibold text-zinc-800">{item.ai_score ?? '--'}</td>
+                    <td className="px-3 py-2.5 text-zinc-600">
+                      <span className="block max-w-48 truncate" title={item.reason}>{item.reason || '--'}</span>
+                    </td>
                     <td className="font-num px-3 py-2.5 text-right">¥{Number(item.recommend_price).toFixed(2)}</td>
                     <td className="font-num px-3 py-2.5 text-right">
                       {item.latest_price ? `¥${Number(item.latest_price).toFixed(2)}` : '--'}
                     </td>
-                    <td className={`font-num px-3 py-2.5 text-right ${pctClass(item.return_t1)}`}>{fmtPct(item.return_t1)}</td>
+                    <td className={`font-num px-3 py-2.5 text-right ${pctClass(item.return_t1)}`}>
+                      {item.return_t1 === null ? (
+                        <span className="whitespace-nowrap rounded-full bg-slate-100 px-2 py-0.5 text-slate-600">待次日验证</span>
+                      ) : fmtPct(item.return_t1)}
+                    </td>
                     <td className={`font-num px-3 py-2.5 text-right ${pctClass(item.return_t5)}`}>{fmtPct(item.return_t5)}</td>
                     <td className={`font-num px-3 py-2.5 text-right ${pctClass(item.return_t20)}`}>{fmtPct(item.return_t20)}</td>
-                    <td className={`font-num px-4 py-2.5 text-right font-semibold ${pctClass(item.current_return_pct)}`}>
-                      {fmtPct(item.current_return_pct)}
+                    <td className={`font-num px-4 py-2.5 text-right font-semibold ${pctClass(item.return_t1 === null ? null : item.current_return_pct)}`}>
+                      {item.return_t1 === null ? '--' : fmtPct(item.current_return_pct)}
                     </td>
                   </tr>
                 ))

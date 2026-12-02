@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Save, Zap, Shield, Database, Bell, RefreshCw } from 'lucide-react'
+import { Save, Zap, Shield, Database, Bell, RefreshCw, Radio, Server } from 'lucide-react'
 import { api } from '../api/client'
+import { useToast } from '../components/Toast'
+import { fieldClass } from './MonitorPage'
 
 export function SettingsPage({ onSaved }: { onSaved: () => void }) {
+  const { showToast } = useToast()
   const [form, setForm] = useState<any>({
     llm_provider: 'deepseek',
     llm_base_url: 'https://api.deepseek.com/v1',
@@ -17,12 +20,17 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
     block_st_stocks: true,
     webhook_type: 'feishu',
     webhook_url: '',
+    monitor_enabled: true,
+    briefing_enabled: true,
+    qmt_enabled: false,
+    qmt_gateway_url: '',
   })
   const [models, setModels] = useState<string[]>(['deepseek-chat', 'deepseek-reasoner'])
   const [modelSource, setModelSource] = useState<string>('default')
   const [loadingModels, setLoadingModels] = useState(false)
   const [customModelMode, setCustomModelMode] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [testing, setTesting] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
 
@@ -34,6 +42,8 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
         setModels(res.models)
         setModelSource(res.source || 'default')
       }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '读取可用模型失败', 'error')
     } finally {
       setLoadingModels(false)
     }
@@ -41,8 +51,11 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
 
   useEffect(() => {
     api.getSettings().then((data) => {
-      setForm(data)
-      fetchModels()
+      setForm((previous: Record<string, unknown>) => ({ ...previous, ...data }))
+      setLoaded(true)
+      void fetchModels()
+    }).catch((error) => {
+      showToast(error instanceof Error ? error.message : '读取配置失败', 'error')
     })
   }, [])
 
@@ -51,11 +64,11 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
     setMsg(null)
     try {
       await api.updateSettings(form)
-      await fetchModels()
-      setMsg('配置已保存并立即生效')
+      showToast('配置已保存并立即生效', 'success')
       onSaved()
+      await fetchModels()
     } catch (e: any) {
-      setMsg(`保存失败：${e.message}`)
+      showToast(`保存失败：${e.message}`, 'error')
     } finally {
       setSaving(false)
     }
@@ -71,7 +84,7 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
       setMsg(`连通性测试成功（${res.model}）：${res.reply}`)
       onSaved()
     } catch (e: any) {
-      setMsg(`连通性测试失败：${e.message}`)
+      showToast(`连通性测试失败：${e.message}`, 'error')
     } finally {
       setTesting(false)
     }
@@ -92,7 +105,7 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
         </div>
         <button
           onClick={handleSave}
-          disabled={saving}
+          disabled={!loaded || saving || testing}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E40AF] disabled:opacity-60"
         >
           <Save className="h-4 w-4" />
@@ -122,7 +135,7 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
             </button>
             <button
               onClick={handleTestLlm}
-              disabled={testing}
+              disabled={!loaded || testing || saving}
               className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
             >
               {testing ? '测试中...' : '测试 DeepSeek 连通性'}
@@ -247,6 +260,33 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
         </div>
       </div>
 
+      <section className="rounded-xl border border-zinc-200 bg-white p-5">
+        <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">
+          <Radio size={16} strokeWidth={1.5} className="text-[#1D4ED8]" aria-hidden="true" /> 自动化与定时任务
+        </h2>
+        <div className="divide-y divide-zinc-200">
+          <SettingSwitch label="盘中自动盯盘" description="A 股交易时段每 15 秒巡检一次条件单和自选异动。"
+            checked={Boolean(form.monitor_enabled)} disabled={!loaded || saving || testing} onChange={(monitor_enabled) => setForm({ ...form, monitor_enabled })} />
+          <SettingSwitch label="自动生成早报与晚报" description="工作日北京时间 08:45 生成早报，15:40 生成晚报。"
+            checked={Boolean(form.briefing_enabled)} disabled={!loaded || saving || testing} onChange={(briefing_enabled) => setForm({ ...form, briefing_enabled })} />
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-zinc-200 bg-white p-5">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <Server size={16} strokeWidth={1.5} className="text-[#1D4ED8]" aria-hidden="true" /> QMT / PTrade 实盘网关
+          </h2>
+          <span className="rounded-md bg-slate-100 px-2 py-1 text-xs font-medium text-zinc-600">预留 · 默认关闭</span>
+        </div>
+        <SettingSwitch label="保存网关启用标记" description="该配置项为后续接入预留。当前工作台仅执行本地模拟交易。"
+          checked={Boolean(form.qmt_enabled)} disabled={!loaded || saving || testing} onChange={(qmt_enabled) => setForm({ ...form, qmt_enabled })} />
+        <label className="mt-2 block text-xs font-medium text-zinc-600">网关 URL（可选）
+          <input type="url" disabled={!loaded || saving || testing} value={form.qmt_gateway_url || ''} placeholder="https://"
+            onChange={(event) => setForm({ ...form, qmt_gateway_url: event.target.value })} className={`font-num ${fieldClass}`} />
+        </label>
+      </section>
+
       {/* Data Sources & Webhook */}
       <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
         <div className="rounded-xl border border-zinc-200 bg-white p-5">
@@ -301,4 +341,17 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
       </div>
     </div>
   )
+}
+
+function SettingSwitch({ label, description, checked, disabled, onChange }: {
+  label: string; description: string; checked: boolean; disabled: boolean; onChange: (checked: boolean) => void
+}) {
+  return <label className="flex cursor-pointer items-center justify-between gap-4 py-3 text-sm">
+    <span><strong className="block font-medium">{label}</strong><span className="mt-1 block text-xs text-zinc-600">{description}</span></span>
+    <span className="relative shrink-0">
+      <input type="checkbox" role="switch" aria-label={label} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)}
+        className="peer absolute inset-0 z-10 size-full cursor-pointer opacity-0 disabled:cursor-default" />
+      <span aria-hidden="true" className="block h-6 w-11 rounded-full bg-zinc-300 transition-colors peer-checked:bg-[#1D4ED8] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[#1D4ED8] peer-disabled:opacity-50 after:absolute after:left-0.5 after:top-0.5 after:size-5 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5" />
+    </span>
+  </label>
 }

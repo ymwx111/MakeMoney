@@ -22,6 +22,10 @@ MANAGED_KEYS: dict[str, tuple[type, Any]] = {
     "block_st_stocks": (bool, settings.block_st_stocks),
     "webhook_url": (str, settings.webhook_url),
     "webhook_type": (str, settings.webhook_type),
+    "monitor_enabled": (bool, True),
+    "briefing_enabled": (bool, True),
+    "qmt_enabled": (bool, False),
+    "qmt_gateway_url": (str, ""),
 }
 
 

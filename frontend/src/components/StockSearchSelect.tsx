@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
 import { api, fmtPct, pctClass } from '../api/client'
 
@@ -44,7 +44,7 @@ export function StockSearchSelect({
   const debounceRef = useRef<number | null>(null)
 
   // Keep controlled text synced in form-picker mode
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!clearOnSelect && value) {
       setText(selectedName ? `${selectedName} (${value})` : value)
     }
@@ -176,7 +176,7 @@ export function StockSearchSelect({
 
   return (
     <div ref={containerRef} className={`relative flex items-center gap-2 ${className}`}>
-      <div className="relative flex-1">
+      <div className="relative min-w-0 flex-1">
         <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
         <input
           value={text}
@@ -193,7 +193,7 @@ export function StockSearchSelect({
             }
           }}
           placeholder={placeholder}
-          className="w-full rounded-lg border border-zinc-200 bg-white py-2 pl-9 pr-8 text-sm text-zinc-900 outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-blue-600/15"
+          className="w-full truncate rounded-lg border border-zinc-200 bg-white py-2 pl-9 pr-9 text-sm text-zinc-900 outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-blue-600/15"
         />
         {text && (
           <button

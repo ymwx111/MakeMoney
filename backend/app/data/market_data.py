@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
-from datetime import datetime, timedelta
+from concurrent.futures import Future
+from datetime import datetime, time as wall_time, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -16,6 +21,15 @@ logger = logging.getLogger(__name__)
 CACHE_DIR = DATA_DIR / "market_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+_MAJOR_INDEX_TARGETS = [
+    ("000001", "sh000001", "上证指数"),
+    ("399001", "sz399001", "深证成指"),
+    ("399006", "sz399006", "创业板指"),
+    ("000300", "sh000300", "沪深300"),
+]
+_RADAR_TTL_SECONDS = 300
+_RADAR_PRIMARY_WAIT_SECONDS = 0.8
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 # Curated high-liquidity A-share liquid universe for fast fallback/screening
 POPULAR_ASHARES: list[dict[str, str]] = [
@@ -87,7 +101,9 @@ def _safe_float(val: str | None) -> float | None:
         return None
 
 
-def fetch_tencent_quotes(tencent_codes: list[str]) -> dict[str, dict[str, Any]]:
+def fetch_tencent_quotes(
+    tencent_codes: list[str], *, timeout: float = 6.0
+) -> dict[str, dict[str, Any]]:
     """Fast, reliable, free real-time A-share & index quotes via Tencent Finance."""
     if not tencent_codes:
         return {}
@@ -99,7 +115,7 @@ def fetch_tencent_quotes(tencent_codes: list[str]) -> dict[str, dict[str, Any]]:
         batch = tencent_codes[i : i + 40]
         url = f"https://qt.gtimg.cn/q={','.join(batch)}"
         try:
-            resp = httpx.get(url, timeout=6.0)
+            resp = httpx.get(url, timeout=timeout)
             resp.encoding = "gbk"
             for line in resp.text.splitlines():
                 if '="' not in line:
@@ -191,20 +207,194 @@ def get_market_session_status() -> dict[str, str]:
     return {"status": "POST_MARKET", "label": "A股盘后"}
 
 
+def _radar_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _radar_stock(
+    symbol: str, name: str, pct: float, price: float | None, previous: float | None
+) -> tuple[float, bool, bool]:
+    limit = get_limit_pct(symbol, name)
+    if price is not None and previous is not None and price > 0 and previous > 0:
+        # Exchange limits are rounded to the nearest tick, or one fen for A-shares.
+        close = Decimal(str(previous))
+        ratio = Decimal(str(limit))
+        tick = Decimal("0.01")
+        limit_up = (close * (1 + ratio)).quantize(tick, rounding=ROUND_HALF_UP)
+        limit_down = (close * (1 - ratio)).quantize(tick, rounding=ROUND_HALF_UP)
+        return pct, pct > 0 and price == float(limit_up), pct < 0 and price == float(limit_down)
+    return pct, math.isclose(pct, limit * 100, abs_tol=0.05), math.isclose(pct, -limit * 100, abs_tol=0.05)
+
+
+def _radar_payload(
+    source: str,
+    sectors: list[dict[str, Any]],
+    stocks: list[tuple[float, bool, bool]],
+    indices: list[float] | None = None,
+) -> dict[str, Any]:
+    advancing = sum(pct > 0 for pct, _, _ in stocks)
+    declining = sum(pct < 0 for pct, _, _ in stocks)
+    flat = len(stocks) - advancing - declining
+    if stocks:
+        score = round(100 * (advancing + flat / 2) / len(stocks))
+    elif indices:
+        positive = sum(pct > 0 for pct in indices)
+        unchanged = sum(pct == 0 for pct in indices)
+        score = round(100 * (positive + unchanged / 2) / len(indices))
+    else:
+        score = 50
+
+    ranked = sorted(sectors, key=lambda row: row["change_pct"])
+    if not ranked:
+        ranked = [{"name": "行情暂不可用", "change_pct": 0.0, "leader": "", "leader_pct": 0.0}]
+    labels = ("冰点谨慎", "偏弱震荡", "中性平衡", "偏暖活跃", "情绪高潮")
+    return {
+        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "source": source,
+        "sentiment_score": score,
+        "sentiment_label": labels[min(score // 20, 4)],
+        "advancing": advancing,
+        "declining": declining,
+        "flat": flat,
+        "limit_up": sum(up for _, up, _ in stocks),
+        "limit_down": sum(down for _, _, down in stocks),
+        "top_sectors": ranked[-8:][::-1],
+        "bottom_sectors": ranked[:8],
+    }
+
+
+def _akshare_radar() -> dict[str, Any] | None:
+    try:
+        import akshare as ak
+
+        sectors = []
+        for row in ak.stock_board_industry_name_em().to_dict("records"):
+            pct = _radar_number(row.get("涨跌幅"))
+            name = row.get("板块名称")
+            if pct is not None and isinstance(name, str) and name:
+                leader = row.get("领涨股票")
+                sectors.append({
+                    "name": name,
+                    "change_pct": pct,
+                    "leader": leader if isinstance(leader, str) else "",
+                    "leader_pct": _radar_number(row.get("领涨股票-涨跌幅")) or 0.0,
+                })
+        if not sectors:
+            return None
+
+        stocks = []
+        for row in ak.stock_zh_a_spot_em().to_dict("records"):
+            pct = _radar_number(row.get("涨跌幅"))
+            price = _radar_number(row.get("最新价"))
+            if pct is not None and (price is None or price > 0):
+                stocks.append(_radar_stock(
+                    str(row.get("代码", "")), str(row.get("名称", "")), pct, price,
+                    _radar_number(row.get("昨收")),
+                ))
+        if stocks:
+            return _radar_payload("akshare", sectors, stocks)
+    except Exception as exc:
+        logger.warning("AKShare market radar failed: %s", exc)
+    return None
+
+
+def _tencent_radar() -> dict[str, Any] | None:
+    stock_codes = [to_tencent_code(stock["symbol"]) for stock in POPULAR_ASHARES]
+    index_codes = [code for _, code, _ in _MAJOR_INDEX_TARGETS]
+    try:
+        quotes = fetch_tencent_quotes(stock_codes + index_codes, timeout=1.0)
+    except Exception as exc:
+        logger.warning("Tencent market radar failed: %s", exc)
+        return None
+
+    industries: dict[str, list[tuple[float, str]]] = {}
+    stocks = []
+    for stock, code in zip(POPULAR_ASHARES, stock_codes):
+        quote = quotes.get(code, {})
+        pct = _radar_number(quote.get("change_pct"))
+        price = _radar_number(quote.get("price"))
+        if pct is None or (price is not None and price <= 0):
+            continue
+        name = quote.get("name") or stock["name"]
+        change = _radar_number(quote.get("change"))
+        previous = round(price - change, 2) if price is not None and change is not None else None
+        stocks.append(_radar_stock(stock["symbol"], name, pct, price, previous))
+        industries.setdefault(stock["industry"], []).append((pct, name))
+    sectors = []
+    for name, members in industries.items():
+        leader_pct, leader = max(members)
+        sectors.append({
+            "name": name,
+            "change_pct": round(sum(pct for pct, _ in members) / len(members), 2),
+            "leader": leader,
+            "leader_pct": leader_pct,
+        })
+    indices = []
+    for code in index_codes:
+        quote = quotes.get(code, {})
+        pct = _radar_number(quote.get("change_pct"))
+        price = _radar_number(quote.get("price"))
+        if pct is not None and (price is None or price > 0):
+            indices.append(pct)
+    if stocks or indices:
+        return _radar_payload("tencent_core_fallback", sectors, stocks, indices)
+    return None
+
+
 class MarketDataService:
     """Unified free A-share market data layer: AKShare primary + BaoStock fallback + local cache."""
+
+    def __init__(self) -> None:
+        self._radar_lock = Lock()
+        self._radar_refresh: Future[dict[str, Any] | None] | None = None
+
+    def get_market_radar(self) -> dict[str, Any]:
+        with self._radar_lock:
+            refresh = self._radar_refresh
+            if refresh is not None and refresh.done():
+                self._radar_refresh = None
+                if radar := refresh.result():
+                    _write_cache("market_radar", radar)
+                    return radar
+
+            cached = _read_cache("market_radar", ttl_seconds=_RADAR_TTL_SECONDS)
+            if cached:
+                return cached
+
+            if self._radar_refresh is None:
+                refresh = Future()
+                self._radar_refresh = refresh
+                # AKShare paginates the all-market snapshot. Let it finish in the
+                # background while requests use one bounded, batched Tencent call.
+                Thread(target=lambda: refresh.set_result(_akshare_radar()), daemon=True).start()
+            else:
+                refresh = self._radar_refresh
+
+            try:
+                radar = refresh.result(timeout=_RADAR_PRIMARY_WAIT_SECONDS)
+                self._radar_refresh = None
+            except TimeoutError:
+                radar = None
+
+            radar = (
+                radar
+                or _tencent_radar()
+                or _read_cache("market_radar", ttl_seconds=86400)
+                or _radar_payload("tencent_core_fallback", [], [])
+            )
+            _write_cache("market_radar", radar)
+            return radar
 
     def get_major_indices(self) -> list[dict[str, Any]]:
         cached = _read_cache("major_indices", ttl_seconds=60)
         if cached:
             return cached
 
-        targets = [
-            ("000001", "sh000001", "上证指数"),
-            ("399001", "sz399001", "深证成指"),
-            ("399006", "sz399006", "创业板指"),
-            ("000300", "sh000300", "沪深300"),
-        ]
+        targets = _MAJOR_INDEX_TARGETS
         results: list[dict[str, Any]] = []
 
         # 1) Fast & reliable real-time Tencent Finance quotes
@@ -439,14 +629,19 @@ class MarketDataService:
     ) -> pd.DataFrame:
         """Fetch前复权(qfq) daily OHLCV DataFrame with columns: date, open, high, low, close, volume, amount, pct_chg, turnover."""
         code = normalize_symbol(symbol)
-        end_dt = end_date or datetime.now().strftime("%Y%m%d")
+        market_now = datetime.now(_SHANGHAI)
+        market_date = market_now.strftime("%Y%m%d")
+        end_dt = end_date or market_date
         end_dt_clean = end_dt.replace("-", "")
         if start_date:
             start_dt_clean = start_date.replace("-", "")
         else:
-            start_dt_clean = (datetime.now() - timedelta(days=int(days * 1.6))).strftime("%Y%m%d")
+            start_dt_clean = (market_now - timedelta(days=int(days * 1.6))).strftime("%Y%m%d")
 
         cache_key = f"kline_{code}_{start_dt_clean}_{end_dt_clean}"
+        if end_dt_clean >= market_date and market_now.time() >= wall_time(15):
+            # The last bar in the intraday cache may still be incomplete.
+            cache_key += "_closed"
         cached = _read_cache(cache_key, ttl_seconds=1800)
         if cached:
             return pd.DataFrame(cached)
@@ -456,7 +651,8 @@ class MarketDataService:
         try:
             import akshare as ak
 
-            raw = ak.stock_zh_a_hist(
+            history = getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
+            raw = history(
                 symbol=code,
                 period="daily",
                 start_date=start_dt_clean,

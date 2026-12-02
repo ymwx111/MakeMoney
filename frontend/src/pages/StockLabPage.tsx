@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   Sparkles,
   Star,
@@ -6,38 +6,86 @@ import {
   TrendingUp,
   TrendingDown,
   ShieldAlert,
+  X,
+  BellPlus,
 } from 'lucide-react'
-import { api, fmtPct, pctClass, ratingMeta, type StockOverview } from '../api/client'
+import { api, fmtPct, pctClass, ratingMeta, type AccountSummary, type StockOverview, type TradeProposal, type WatchlistRow } from '../api/client'
 import { KlineChart } from '../components/KlineChart'
-import { StockSearchSelect } from '../components/StockSearchSelect'
+import { RiskChecks } from '../components/RiskChecks'
+import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
+import { useToast } from '../components/Toast'
+import { MonitorRuleDialog, secondaryButton } from './MonitorPage'
 
 interface Props {
   symbol: string
+  watchlist: WatchlistRow[]
+  watchlistSymbols: Set<string>
+  account: AccountSummary | undefined
   onSelectSymbol: (symbol: string) => void
-  onChanged: () => void
+  onChanged: () => Promise<void>
+  onMonitorChanged: () => void
 }
 
-export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
-  const [overview, setOverview] = useState<StockOverview | null>(null)
+const actionLabels: Record<string, string> = {
+  BUY: '建议买入',
+  HOLD: '中性持有 / 观望',
+  SELL: '建议卖出',
+}
+
+function parseThesisItems(raw: string): string[] {
+  let text = raw.trim()
+  if (text.startsWith('[') && text.endsWith(']')) {
+    const body = text.slice(1, -1)
+    const literal = /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g
+    const items = [...body.matchAll(literal)]
+    if (/^\s*(?:(?:\0\s*,\s*)*\0\s*,?)?\s*$/.test(body.replace(literal, '\0'))) {
+      const escapes: Record<string, string> = { n: '\n', r: '\r', t: '\t', '\\': '\\', "'": "'", '"': '"' }
+      text = items.map(([item]) => item.slice(1, -1).replace(/\\([nrt\\'"])/g, (_, escaped) => escapes[escaped])).join('\n')
+    }
+  }
+  return text.split(/\r?\n/).map((line) => line.trim().replace(/^(?:\d+[.)、．）]\s*|[-*]\s+)/, '')).filter(Boolean)
+}
+
+export function StockLabPage({ symbol, watchlist, watchlistSymbols, account, onSelectSymbol, onChanged, onMonitorChanged }: Props) {
+  const { showToast } = useToast()
+  const [stockData, setStockData] = useState<(StockOverview & { requestedSymbol: string }) | null>(null)
   const [loading, setLoading] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  const loadOverview = async (sym: string) => {
-    setLoading(true)
-    setError(null)
-    try {
-      const data = await api.getStockOverview(sym, 180)
-      setOverview(data)
-    } catch (e: any) {
-      setError(e.message)
-    } finally {
-      setLoading(false)
-    }
-  }
+  const [watchlistBusy, setWatchlistBusy] = useState(false)
+  const [monitorStock, setMonitorStock] = useState<SelectedStock>()
+  const [buyPrice, setBuyPrice] = useState('')
+  const [buyQuantity, setBuyQuantity] = useState('100')
+  const [buyBusy, setBuyBusy] = useState(false)
+  const [buyProposal, setBuyProposal] = useState<TradeProposal | null>(null)
+  const [buyError, setBuyError] = useState('')
+  const buyDialog = useRef<HTMLDialogElement>(null)
+  const overview = stockData?.requestedSymbol === symbol ? stockData : null
+  const activeSymbol = overview?.symbol ?? symbol
+  const inWatchlist = watchlistSymbols.has(activeSymbol)
+  const ind = overview?.indicators || {}
+  const spotPrice = Number(overview?.spot?.price)
+  const latestPrice = spotPrice > 0 ? spotPrice : Number(ind.close)
+  const changePct = (spotPrice > 0 ? overview?.spot?.change_pct : undefined) ?? ind.pct_chg
+  const price = Number(buyPrice)
+  const quantity = Number(buyQuantity)
+  const amount = price * quantity
+  const validBuy = price > 0 && Number.isFinite(amount) && quantity >= 100 && quantity % 100 === 0
+  const holding = account?.positions.find((position) => position.symbol === activeSymbol)
+  const positionPct = account && validBuy
+    ? ((holding?.market_value ?? 0) + amount) / Math.max(1, account.total_equity) * 100
+    : undefined
 
   useEffect(() => {
-    if (symbol) loadOverview(symbol)
+    let active = true
+    if (!symbol) return
+    setLoading(true)
+    setError(null)
+    api.getStockOverview(symbol, 180)
+      .then((data) => { if (active) setStockData({ ...data, requestedSymbol: symbol }) })
+      .catch((error) => { if (active) setError(error instanceof Error ? error.message : '获取个股行情失败') })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
   }, [symbol])
 
   const handleAnalyze = async () => {
@@ -45,11 +93,13 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
     setAnalyzing(true)
     setError(null)
     try {
-      await api.analyzeStock(overview.symbol, true)
-      await loadOverview(overview.symbol)
+      const { report } = await api.analyzeStock(overview.symbol, true)
+      setStockData((current) => current?.symbol === report.symbol
+        ? { ...current, reports: [report, ...current.reports.filter((item) => item.id !== report.id)].slice(0, 5) }
+        : current)
       onChanged()
-    } catch (e: any) {
-      setError(e.message)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '深度诊股失败', 'error')
     } finally {
       setAnalyzing(false)
     }
@@ -57,21 +107,68 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
 
   const handleToggleWatchlist = async () => {
     if (!overview) return
+    setWatchlistBusy(true)
     try {
-      if (overview.in_watchlist) {
+      if (inWatchlist) {
         await api.removeWatchlist(overview.symbol)
       } else {
         await api.addWatchlist({ symbol: overview.symbol, name: overview.name })
       }
-      await loadOverview(overview.symbol)
-      onChanged()
-    } catch (e: any) {
-      alert(e.message)
+      await onChanged()
+      showToast(`已将 ${overview.name} ${inWatchlist ? '移出' : '加入'}自选股`, 'success')
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '更新自选股失败', 'error')
+    } finally {
+      setWatchlistBusy(false)
+    }
+  }
+
+  const openBuyDialog = () => {
+    setBuyPrice(latestPrice > 0 ? latestPrice.toFixed(2) : '')
+    setBuyQuantity('100')
+    setBuyProposal(null)
+    setBuyError('')
+    buyDialog.current?.showModal()
+  }
+
+  const handleBuy = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!overview || !validBuy || buyBusy || buyProposal?.risk_passed === false) return
+
+    setBuyBusy(true)
+    setBuyError('')
+    let proposal = buyProposal
+    try {
+      if (!proposal) {
+        proposal = await api.createProposal({
+          symbol: overview.symbol,
+          name: overview.name,
+          side: 'BUY',
+          price,
+          quantity,
+          rationale: '个股投研室模拟买入',
+          source: 'MANUAL',
+        })
+        setBuyProposal(proposal)
+      }
+      if (!proposal.risk_passed) return
+
+      await api.confirmProposal(proposal.id, { note: '个股投研室确认模拟买入' })
+      buyDialog.current?.close()
+      showToast(`已模拟买入 ${overview.name} ${quantity} 股`, 'success')
+    } catch (error) {
+      setBuyError(error instanceof Error ? error.message : '模拟买入失败')
+    } finally {
+      if (proposal) void onChanged()
+      setBuyBusy(false)
     }
   }
 
   const latestReport = overview?.reports?.[0] || null
-  const ind = overview?.indicators || {}
+  const createdAt = latestReport?.created_at
+  const reportDate = createdAt
+    ? new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(createdAt) ? createdAt : createdAt + 'Z')
+    : null
 
   return (
     <div className="space-y-5">
@@ -79,24 +176,36 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <StockSearchSelect
           className="w-full max-w-md"
-          placeholder="输入 A 股代码或简称（如 600206 / 有研新材）回车查询..."
+          placeholder="搜代码或简称（如 600206 / 有研新材）"
           showSubmitButton
           clearOnSelect
           onSelect={(s) => onSelectSymbol(s.symbol)}
         />
 
         {overview && (
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={handleToggleWatchlist}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-sm font-medium transition ${
-                overview.in_watchlist
+              title={inWatchlist ? '移出自选' : '加入自选'}
+              disabled={watchlistBusy}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-sm font-medium transition disabled:opacity-60 ${
+                inWatchlist
                   ? 'border-amber-200 bg-amber-50 text-amber-800'
                   : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
               }`}
             >
-              <Star className={`h-4 w-4 ${overview.in_watchlist ? 'fill-amber-500 text-amber-500' : ''}`} />
-              {overview.in_watchlist ? '已在自选' : '加入自选'}
+              <Star className={`h-4 w-4 ${inWatchlist ? 'fill-amber-500 text-amber-500' : ''}`} />
+              {inWatchlist ? '已在自选' : '加入自选'}
+            </button>
+            <button
+              onClick={openBuyDialog}
+              className="rounded-lg border border-blue-200 bg-white px-3.5 py-2 text-sm font-medium text-[#1D4ED8] transition hover:bg-blue-50"
+            >
+              模拟买入
+            </button>
+            <button type="button" className={secondaryButton}
+              onClick={() => setMonitorStock({ symbol: activeSymbol, name: overview.name, price: latestPrice })}>
+              <BellPlus size={16} strokeWidth={1.5} aria-hidden="true" /> 设条件单
             </button>
             <button
               onClick={handleAnalyze}
@@ -110,14 +219,139 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
         )}
       </div>
 
+      {monitorStock && <MonitorRuleDialog initialStock={monitorStock} onClose={() => setMonitorStock(undefined)} onCreated={() => {
+        setMonitorStock(undefined)
+        onMonitorChanged()
+      }} />}
+
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
+
+      <div role="group" aria-label="自选股快捷切换" className="flex min-w-0 items-center gap-3 rounded-xl border border-zinc-200 bg-white px-3 py-2">
+        <span className="shrink-0 text-xs font-semibold text-zinc-600">自选股快捷切换</span>
+        <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto p-1">
+          {watchlist.length === 0 && <span className="whitespace-nowrap text-xs text-zinc-500">暂无自选股</span>}
+          {watchlist.map((item) => (
+            <button
+              key={item.symbol}
+              onClick={() => onSelectSymbol(item.symbol)}
+              aria-pressed={item.symbol === activeSymbol}
+              className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${
+                item.symbol === activeSymbol
+                  ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                  : 'border-zinc-200 bg-white text-zinc-700 hover:border-blue-300'
+              }`}
+            >
+              {item.name}
+              <span className={`font-num ${pctClass(item.change_pct)}`}>{fmtPct(item.change_pct)}</span>
+            </button>
+          ))}
+        </div>
+      </div>
 
       {loading && !overview ? (
         <div className="h-96 animate-pulse rounded-xl border border-zinc-200 bg-white" />
       ) : overview ? (
         <>
+          <dialog
+            ref={buyDialog}
+            aria-labelledby="quick-buy-title"
+            onCancel={(event) => { if (buyBusy) event.preventDefault() }}
+            className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-zinc-200 bg-white p-5 text-zinc-900 shadow-xl backdrop:bg-slate-900/35"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="quick-buy-title" className="text-base font-semibold">虚拟模拟买入（不涉及真实资金）</h2>
+                <p className="mt-1 text-sm text-zinc-600">
+                  {overview.name} <span className="font-num text-xs text-zinc-500">{overview.symbol}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => buyDialog.current?.close()}
+                disabled={buyBusy}
+                aria-label="关闭模拟买入"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 hover:bg-slate-100 hover:text-zinc-900 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={handleBuy} className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="text-xs font-medium text-zinc-600">
+                  模拟买入价（元）
+                  <input
+                    autoFocus
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    disabled={buyBusy}
+                    value={buyPrice}
+                    onChange={(event) => {
+                      setBuyPrice(event.target.value)
+                      setBuyProposal(null)
+                      setBuyError('')
+                    }}
+                    className="font-num mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                  />
+                  <span className="mt-1 block font-normal text-zinc-500">最新价 {latestPrice > 0 ? `¥${latestPrice.toFixed(2)}` : '--'}</span>
+                </label>
+                <label className="text-xs font-medium text-zinc-600">
+                  买入数量（股）
+                  <input
+                    type="number"
+                    min="100"
+                    step="100"
+                    required
+                    disabled={buyBusy}
+                    value={buyQuantity}
+                    onChange={(event) => {
+                      setBuyQuantity(event.target.value)
+                      setBuyProposal(null)
+                      setBuyError('')
+                    }}
+                    className="font-num mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                  />
+                  <span className="mt-1 block font-normal text-zinc-500">每手 100 股，按整手买入</span>
+                </label>
+              </div>
+
+              <dl className="grid grid-cols-2 gap-3 rounded-lg border border-zinc-200 bg-slate-50 px-3 py-2.5">
+                <div>
+                  <dt className="text-xs text-zinc-600">预估金额（未含费用）</dt>
+                  <dd className="font-num mt-1 text-sm font-semibold">
+                    {validBuy ? `¥${amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '--'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-zinc-600">买入后单股仓位</dt>
+                  <dd className="font-num mt-1 text-sm font-semibold">{fmtPct(positionPct, false)}</dd>
+                </div>
+              </dl>
+
+              {buyProposal?.risk_passed === false && (
+                <div role="alert" className="space-y-2">
+                  <p className="text-sm font-medium text-red-700">模拟买入被风控拦截</p>
+                  <RiskChecks checks={buyProposal.risk_checks} />
+                </div>
+              )}
+              {buyError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{buyError}</p>}
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={!validBuy || buyBusy || buyProposal?.risk_passed === false}
+                  className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {buyBusy ? '风控检查与确认中…' : '确认模拟买入'}
+                </button>
+              </div>
+            </form>
+          </dialog>
+
           {/* Stock Title + Key Deterministic Metrics */}
           <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-zinc-100 pb-4">
@@ -129,11 +363,11 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                 </span>
               </div>
               <div className="flex items-baseline gap-3">
-                <span className={`font-num text-2xl font-semibold ${pctClass(ind.pct_chg)}`}>
-                  ¥{Number(ind.close || overview.spot?.price || 0).toFixed(2)}
+                <span className={`font-num text-2xl font-semibold ${pctClass(changePct)}`}>
+                  {latestPrice > 0 ? `¥${latestPrice.toFixed(2)}` : '--'}
                 </span>
-                <span className={`font-num text-sm font-semibold ${pctClass(ind.pct_chg)}`}>
-                  {fmtPct(ind.pct_chg)}
+                <span className={`font-num text-sm font-semibold ${pctClass(changePct)}`}>
+                  {fmtPct(changePct)}
                 </span>
               </div>
             </div>
@@ -146,8 +380,8 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                 { label: '换手率', val: ind.turnover !== undefined ? `${ind.turnover}%` : '--' },
                 { label: '动态 PE', val: overview.spot?.pe_ttm ?? '--' },
                 { label: '市净率 PB', val: overview.spot?.pb ?? '--' },
-                { label: '20日支撑', val: ind.support_20d ? `¥${ind.support_20d}` : '--' },
-                { label: '20日压力', val: ind.resistance_20d ? `¥${ind.resistance_20d}` : '--' },
+                { label: '20日支撑', val: typeof ind.support_20d === 'number' ? `¥${ind.support_20d.toFixed(2)}` : '--' },
+                { label: '20日压力', val: typeof ind.resistance_20d === 'number' ? `¥${ind.resistance_20d.toFixed(2)}` : '--' },
               ].map((m) => (
                 <div key={m.label}>
                   <div className="text-xs text-zinc-400">{m.label}</div>
@@ -196,10 +430,15 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                 </p>
               </div>
               {latestReport && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded-md bg-slate-100 px-2.5 py-1 font-num text-xs text-zinc-600">
                     模型：{latestReport.model_used}
                   </span>
+                  {reportDate && !Number.isNaN(reportDate.getTime()) && (
+                    <time dateTime={reportDate.toISOString()} className="font-num whitespace-nowrap text-xs text-zinc-500">
+                      {reportDate.toLocaleString('zh-CN', { hour12: false })}
+                    </time>
+                  )}
                   <span
                     className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${ratingMeta(latestReport.rating).cls}`}
                   >
@@ -228,10 +467,10 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                   <div className="text-xs font-semibold uppercase tracking-wide text-[#1D4ED8]">
                     投资组合经理最终决议
                   </div>
-                  <p className="mt-1.5 text-sm leading-relaxed text-zinc-800">{latestReport.final_verdict}</p>
+                  <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-zinc-800">{latestReport.final_verdict}</p>
                   <div className="font-num mt-3 flex flex-wrap gap-5 border-t border-blue-100 pt-2.5 text-xs text-zinc-600">
                     <span>
-                      建议方向：<strong className="text-zinc-900">{latestReport.suggested_action}</strong>
+                      建议方向：<strong className="text-zinc-900">{actionLabels[latestReport.suggested_action] ?? '暂无建议'}</strong>
                     </span>
                     {latestReport.entry_price_low && latestReport.entry_price_high && (
                       <span>
@@ -252,15 +491,15 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                   <div className="rounded-xl border border-zinc-200 bg-slate-50/50 p-4">
                     <div className="text-xs font-semibold text-zinc-700">技术面分析师</div>
-                    <p className="mt-2 text-xs leading-relaxed text-zinc-600">{latestReport.technical_summary}</p>
+                    <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-zinc-600">{latestReport.technical_summary}</p>
                   </div>
                   <div className="rounded-xl border border-zinc-200 bg-slate-50/50 p-4">
                     <div className="text-xs font-semibold text-zinc-700">基本面分析师</div>
-                    <p className="mt-2 text-xs leading-relaxed text-zinc-600">{latestReport.fundamental_summary}</p>
+                    <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-zinc-600">{latestReport.fundamental_summary}</p>
                   </div>
                   <div className="rounded-xl border border-zinc-200 bg-slate-50/50 p-4">
                     <div className="text-xs font-semibold text-zinc-700">资金与舆情分析师</div>
-                    <p className="mt-2 text-xs leading-relaxed text-zinc-600">{latestReport.sentiment_summary}</p>
+                    <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-zinc-600">{latestReport.sentiment_summary}</p>
                   </div>
                 </div>
 
@@ -271,25 +510,25 @@ export function StockLabPage({ symbol, onSelectSymbol, onChanged }: Props) {
                       <TrendingUp className="h-4 w-4" />
                       多头研究员核心论据
                     </div>
-                    <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-zinc-700">
-                      {latestReport.bull_thesis}
-                    </p>
+                    <ul className="mt-2 list-disc space-y-1 pl-4 text-xs leading-relaxed text-zinc-700">
+                      {parseThesisItems(latestReport.bull_thesis).map((item, index) => <li key={index}>{item}</li>)}
+                    </ul>
                   </div>
                   <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-4">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
                       <TrendingDown className="h-4 w-4" />
                       空头风控研究员核心论据
                     </div>
-                    <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-zinc-700">
-                      {latestReport.bear_thesis}
-                    </p>
+                    <ul className="mt-2 list-disc space-y-1 pl-4 text-xs leading-relaxed text-zinc-700">
+                      {parseThesisItems(latestReport.bear_thesis).map((item, index) => <li key={index}>{item}</li>)}
+                    </ul>
                   </div>
                 </div>
 
                 {/* Risk Warnings */}
                 <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/50 px-3.5 py-2.5 text-xs text-amber-900">
                   <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                  <span>{latestReport.risk_warnings}</span>
+                  <span className="whitespace-pre-line">{latestReport.risk_warnings}</span>
                 </div>
               </div>
             )}
