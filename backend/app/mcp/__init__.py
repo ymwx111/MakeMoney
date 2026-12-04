@@ -1,0 +1,1 @@
+"""MakeMoney Financial MCP server."""

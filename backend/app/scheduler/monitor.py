@@ -44,6 +44,13 @@ def _matches(rule: MonitorRule, price: float, change_pct: float | None) -> bool:
         return change_pct is not None and change_pct <= rule.threshold
     if rule.rule_type == "CHANGE_PCT_ABOVE":
         return change_pct is not None and change_pct >= rule.threshold
+    if rule.rule_type == "TRAILING_TAKE_PROFIT":
+        if price <= 0 or rule.action_side != "ALERT" or rule.execution_mode != "NOTIFY_ONLY":
+            return False
+        high = max(rule.high_watermark or 0, price)
+        rule.high_watermark = high
+        limit = high * (1 - rule.threshold / 100)
+        return price < high and (price <= limit or math.isclose(price, limit, rel_tol=1e-12))
     return False
 
 
@@ -146,20 +153,23 @@ def _record_alerts(
 
 def scan_monitor_rules(
     db: Session, force: bool = False, *, bridge_client: QmtBridgeClient | None = None,
-    split_symbols: set[str] | None = None,
+    split_symbols: set[str] | None = None, reminders_only: bool = False,
 ) -> dict[str, Any]:
     global last_scan_at
 
     with monitor_scan_lock:
         if not force and not is_ashare_trading_time():
             return {"skipped": True, "reason": "非A股交易时段"}
-        rules = list(db.scalars(
-            select(MonitorRule).where(MonitorRule.status == "ACTIVE").order_by(MonitorRule.id)
-        ))
+        statement = select(MonitorRule).where(MonitorRule.status == "ACTIVE").order_by(MonitorRule.id)
+        if reminders_only:
+            statement = statement.where(MonitorRule.action_side == "ALERT", MonitorRule.execution_mode == "NOTIFY_ONLY")
+        rules = list(db.scalars(statement))
         watchlist = list(db.scalars(select(WatchlistItem)))
-        conditions = db.execute(select(ArmedConditionalOrder.symbol, ArmedConditionalOrder.status).where(
-            ArmedConditionalOrder.status.in_({"ARMED", "PAUSED"}),
-        )).all()
+        conditions = []
+        if not reminders_only:
+            conditions = db.execute(select(ArmedConditionalOrder.symbol, ArmedConditionalOrder.status).where(
+                ArmedConditionalOrder.status.in_({"ARMED", "PAUSED"}),
+            )).all()
         codes = sorted({to_tencent_code(item.symbol) for item in [*rules, *watchlist]})
         if conditions and is_ashare_trading_time():
             codes = sorted(set(codes) | {live_quote_code(symbol) for symbol, status in conditions if status == "ARMED"})
@@ -191,7 +201,7 @@ def scan_monitor_rules(
             )
             notifications.extend(("持仓保护条件单", alert.message) for alert in condition_scan.pop("alerts"))
             result["conditions"] = condition_scan
-        if is_ashare_trading_time(now.replace(tzinfo=UTC)):
+        if not reminders_only and is_ashare_trading_time(now.replace(tzinfo=UTC)):
             last_scan_at = now
 
     for title, message in notifications:

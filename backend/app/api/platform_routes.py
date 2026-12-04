@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 from app.agents.deepseek_engine import EVIDENCE_PROMPT_RULES, _build_client, _chat, evidence_grounded_text
 from app.core.database import get_db
 from app.core.settings_store import get_runtime_settings
-from app.data.market_data import fetch_tencent_quotes, market_data, normalize_symbol, to_tencent_code
+from app.data.intraday import ALLOWED_INDEX_SPECS, fetch_index_intraday_series, fetch_live_index_quotes
+from app.data.market_data import fetch_tencent_quotes, get_market_session_status, market_data, normalize_symbol, to_tencent_code
 from app.models.entities import DailyBriefing, DeployedStrategy, ManualTradeRecord, RealHolding, TradeJournalMemory, TradeOrder
 from app.portfolio.context import attach_journal_scope, build_guardian_context, resolve_guardian_account, scoped_journal_query
 from app.quant.backtester import STRATEGY_TEMPLATES
@@ -283,6 +284,54 @@ def get_market_radar() -> dict[str, Any]:
     return market_data.get_market_radar()
 
 
+def _fallback_overview_indices() -> list[dict[str, Any]]:
+    codes = {symbol: code for code, (symbol, _) in ALLOWED_INDEX_SPECS.items()}
+    indices = []
+    for row in market_data.get_major_indices():
+        symbol = row["symbol"]
+        if symbol not in codes:
+            continue
+        amount = row.get("volume")
+        indices.append({
+            "code": codes[symbol], "symbol": symbol, "name": row["name"], "price": row["price"],
+            "prev_close": None, "open": None, "high": None, "low": None, "volume": None,
+            "amount": amount if isinstance(amount, (int, float)) and math.isfinite(amount) and amount > 0 else None,
+            "change": row.get("change"), "change_pct": row.get("change_pct"), "date": None, "as_of": None,
+            "is_trading_time": False, "source": "缓存/回退行情",
+        })
+    return indices
+
+
+@platform_router.get("/market/overview")
+def get_market_overview(include_radar: bool = Query(default=True)) -> dict[str, Any]:
+    session = get_market_session_status()
+    indices = fetch_live_index_quotes() or _fallback_overview_indices()
+    by_code = {item["code"]: item for item in indices}
+    sh = by_code.get("sh000001", {}).get("amount")
+    sz = by_code.get("sz399001", {}).get("amount")
+    total_turnover_yuan = (
+        round(float(sh) + float(sz), 2)
+        if sh is not None and sz is not None and math.isfinite(sh) and math.isfinite(sz) and sh > 0 and sz > 0
+        else None
+    )
+    return {
+        "session": session,
+        "indices": indices,
+        "total_turnover_yuan": total_turnover_yuan,
+        "as_of": max((item["as_of"] for item in indices if item.get("as_of")), default=None),
+        "source": next((item["source"] for item in indices if item.get("source")), None),
+        "radar": market_data.get_market_radar() if include_radar else None,
+    }
+
+
+@platform_router.get("/market/indices/{code}/intraday")
+def get_market_index_intraday(code: str, span: Literal["1d", "5d"] = Query(default="1d")) -> dict[str, Any]:
+    normalized = code.strip().lower()
+    if normalized not in ALLOWED_INDEX_SPECS:
+        raise HTTPException(status_code=404, detail="不支持的大盘指数代码")
+    return fetch_index_intraday_series(normalized, span=span)
+
+
 @platform_router.get("/real-holdings")
 def list_real_holdings(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = list(db.scalars(select(RealHolding).order_by(RealHolding.id.desc())))
@@ -526,16 +575,27 @@ def review_journal(
     else:
         order_label = "已入账成交"
         evidence = build_guardian_context(db, selected, symbol=req.symbol or None)
-        fills_query = select(ManualTradeRecord).filter_by(account_id=selected).order_by(
-            ManualTradeRecord.trade_date.desc(), ManualTradeRecord.trade_time.desc(), ManualTradeRecord.id.desc(),
-        ).limit(20)
-        if req.symbol:
-            fills_query = fills_query.where(ManualTradeRecord.symbol == req.symbol)
-        orders = [
-            {"date": order.trade_date, "trade_time": order.trade_time, "symbol": order.symbol,
-             "side": order.side, "quantity": order.quantity, "price": order.price, "record_id": order.id}
-            for order in db.scalars(fills_query)
-        ]
+        if req.account_id is not None:
+            from app.api.guardian_routes import account_fills
+
+            orders = [
+                {"date": fill["trade_date"], "trade_time": fill["trade_time"], "symbol": fill["symbol"],
+                 "side": fill["side"], "quantity": fill["quantity"], "price": fill["price"],
+                 "record_id": fill["record_id"], "broker_trade_id": fill["broker_trade_id"],
+                 "source_kind": fill["source_kind"], "source_label": fill["source_label"]}
+                for fill in account_fills(db, selected, symbol=req.symbol or None, limit=20)
+            ]
+        else:
+            fills_query = select(ManualTradeRecord).filter_by(account_id=selected).order_by(
+                ManualTradeRecord.trade_date.desc(), ManualTradeRecord.trade_time.desc(), ManualTradeRecord.id.desc(),
+            ).limit(20)
+            if req.symbol:
+                fills_query = fills_query.where(ManualTradeRecord.symbol == req.symbol)
+            orders = [
+                {"date": order.trade_date, "trade_time": order.trade_time, "symbol": order.symbol,
+                 "side": order.side, "quantity": order.quantity, "price": order.price, "record_id": order.id}
+                for order in db.scalars(fills_query)
+            ]
         memories = evidence.pop("memories")
     buys = sum(order["side"] == "BUY" for order in orders)
     sells = sum(order["side"] == "SELL" for order in orders)
@@ -543,7 +603,8 @@ def review_journal(
     review = f"## 交易纪律复盘\n\n{summary}\n\n- 交易前记录入场依据、失效条件和计划仓位。\n- 交易后核对实际执行与计划，复盘出现偏差的原因。"
     if selected is not None and orders:
         last_order = orders[0]
-        review += f"\n- 最近入账成交 #{last_order['record_id']} · {last_order['date']} · {last_order['symbol']} · {last_order['quantity']} 股。"
+        source_label = f"（{last_order['source_label']}）" if "source_label" in last_order else ""
+        review += f"\n- 最近入账成交 #{last_order['record_id']} · {last_order['date']} · {last_order['symbol']} · {last_order['quantity']} 股{source_label}。"
     if memories:
         review += f"\n- 对照最近的日记《{memories[0]['title']}》，记录一次执行结果。"
     if evidence and evidence["risk"]:

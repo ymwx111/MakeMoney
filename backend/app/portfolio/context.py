@@ -9,8 +9,12 @@ from app.portfolio.accounts import list_account_holdings
 from app.portfolio.statements import normalize_instrument
 
 
-def resolve_guardian_account(db: Session, account_id: int | None = None) -> GuardianAccount | None:
-    accounts = select(GuardianAccount).where(GuardianAccount.mode != "PAPER")
+def resolve_guardian_account(
+    db: Session, account_id: int | None = None, *, include_paper: bool = False,
+) -> GuardianAccount | None:
+    accounts = select(GuardianAccount)
+    if not include_paper:
+        accounts = accounts.where(GuardianAccount.mode != "PAPER")
     if account_id is not None:
         return db.scalar(accounts.where(GuardianAccount.id == account_id))
     return db.scalar(accounts.order_by(GuardianAccount.id).limit(1))
@@ -42,8 +46,10 @@ def attach_journal_scope(db: Session, memory: TradeJournalMemory, account_id: in
     db.add(GuardianJournalScope(memory_id=memory.id, account_id=account_id))
 
 
-def build_guardian_context(db: Session, account_id: int | None = None, *, symbol: str | None = None) -> dict:
-    account = resolve_guardian_account(db, account_id)
+def build_guardian_context(
+    db: Session, account_id: int | None = None, *, symbol: str | None = None, include_paper: bool = False,
+) -> dict:
+    account = resolve_guardian_account(db, account_id, include_paper=include_paper)
     output = {"account": None, "holdings": [], "memories": [], "risk": [], "evidence_refs": [], "risk_fetch_ids": []}
     if account is not None:
         output["account"] = {

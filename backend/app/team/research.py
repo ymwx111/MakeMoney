@@ -247,11 +247,11 @@ def _valuation(plan: dict) -> dict:
                   missing=[] if dated == len(rows) else ["缺少日期的快照不能作同期比较"])
 
 
-def _portfolio(db: Session, account_id: int | None) -> dict:
+def _portfolio(db: Session, account_id: int | None, *, include_paper: bool = False) -> dict:
     if account_id is None:
         return result("portfolio", "选择要分析的持仓账户", "选择你希望分析的账户，即可查看持仓、已取得报价的市值和已登记的风险证据。",
                       missing=["选定账户"], holdings=[])
-    context = build_guardian_context(db, account_id)
+    context = build_guardian_context(db, account_id, include_paper=include_paper)
     account = context.get("account")
     if not account:
         return result("portfolio", "账户暂不可用", "请重新选择一个账户。", missing=["选定账户"], holdings=[])

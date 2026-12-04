@@ -34,6 +34,7 @@ _SENSITIVE_PATHS = (
     "/api/strategies/deployed",
     "/api/settings",
     "/api/guardian",
+    "/api/agentteams",
 )
 
 
@@ -113,13 +114,18 @@ def _has_loopback_peer(request: Request) -> bool:
         return False
 
 
-def _is_sensitive_write(request: Request) -> bool:
-    if request.method in {"GET", "HEAD", "OPTIONS"}:
-        return False
+def _route_path(request: Request) -> str:
     path = request.scope["path"]
     root_path = request.scope.get("root_path", "")
     if root_path and path.startswith(f"{root_path}/"):
         path = path[len(root_path):]
+    return path
+
+
+def _is_sensitive_write(request: Request) -> bool:
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+    path = _route_path(request)
     if re.fullmatch(r"/api/team/sessions/\d+/research/\d+/confirm", path):
         return True
     return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _SENSITIVE_PATHS)
@@ -158,6 +164,15 @@ def require_loopback_origin_and_token(
 
         request = Request(scope)
         origins = request.headers.getlist("origin")
+        if _route_path(request) == "/mcp":
+            if origins:
+                await JSONResponse({"detail": "MCP endpoint does not allow browser Origin"}, status_code=403)(
+                    scope, receive, send
+                )
+            else:
+                await app(scope, receive, send)
+            return
+
         detail = None
         if origins and (len(origins) != 1 or not _is_loopback_origin(origins[0])):
             detail = "Origin must be loopback"

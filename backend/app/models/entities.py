@@ -54,6 +54,7 @@ class MonitorRule(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     rule_type: Mapped[str] = mapped_column(String(32))
     threshold: Mapped[float] = mapped_column(Float)
+    high_watermark: Mapped[float | None] = mapped_column(Float)
     action_side: Mapped[str] = mapped_column(String(8))
     quantity: Mapped[int] = mapped_column(Integer, default=100)
     execution_mode: Mapped[str] = mapped_column(String(24), default="NOTIFY_ONLY")
@@ -80,6 +81,19 @@ class MonitorAlert(Base):
     message: Mapped[str] = mapped_column(Text, default="")
     is_read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+
+
+class TodayItemState(Base):
+    __tablename__ = "today_item_states"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("guardian_accounts.id", ondelete="CASCADE"))
+    item_key: Mapped[str] = mapped_column(String(128))
+    state: Mapped[str] = mapped_column(String(16))
+    snooze_until: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[str] = mapped_column(String(64))
+
+    __table_args__ = (Index("uq_today_item_states_scope", func.coalesce(account_id, -1), item_key, unique=True),)
 
 
 class DailyAnalysisReport(Base):
@@ -271,6 +285,15 @@ class TeamSession(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=func.now(), onupdate=func.now()
     )
+
+
+class AgentTeamsSessionRoom(Base):
+    __tablename__ = "agentteams_session_rooms"
+
+    session_id: Mapped[int] = mapped_column(ForeignKey("team_sessions.id", ondelete="CASCADE"), primary_key=True)
+    matrix_room_id: Mapped[str] = mapped_column(String(160))
+    matrix_since: Mapped[str] = mapped_column(Text, server_default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class TeamMessage(Base):

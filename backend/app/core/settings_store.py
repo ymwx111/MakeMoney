@@ -24,6 +24,7 @@ MANAGED_KEYS: dict[str, tuple[type, Any]] = {
     "webhook_type": (str, settings.webhook_type),
     "monitor_enabled": (bool, True),
     "briefing_enabled": (bool, True),
+    "agentteams_enabled": (bool, True),
     "qmt_enabled": (bool, False),
     "qmt_gateway_url": (str, ""),
 }

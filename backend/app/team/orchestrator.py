@@ -160,6 +160,7 @@ def _persist_message(
     cards: list[dict[str, Any]] | None = None,
     artifact: dict[str, Any] | None = None,
     private_title: bool = False,
+    sender_name: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     values = {"updated_at": func.now()}
     if role == "user":
@@ -178,7 +179,7 @@ def _persist_message(
     row = TeamMessage(
         session_id=session_id,
         sender_role=role,
-        sender_name="用户" if role == "user" else TEAM_ROSTER[role]["name"],
+        sender_name=sender_name if sender_name is not None else ("用户" if role == "user" else TEAM_ROSTER[role]["name"]),
         content=content,
         tool_calls_json=json.dumps(tool_calls or [], ensure_ascii=False),
         cards_json=json.dumps(cards or [], ensure_ascii=False),
@@ -649,7 +650,7 @@ async def stream_team_chat(
     if saved_user is None:
         yield done
         return
-    yield {"event": "status", "data": {"message": "正在识别投研请求…"}}
+    yield {"event": "status", "data": {"message": "正在识别投研请求…", "turn_id": saved_user[0]["id"]}}
     mentioned = _mentioned_roles(user_message)
     text = _MENTION.sub("", user_message).strip(" ，,：:\t\n")
     stock, stock_name = ("", "") if _WATCHLIST_LIST.fullmatch(text) else await asyncio.to_thread(

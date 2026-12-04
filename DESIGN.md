@@ -26,7 +26,7 @@ Strict cool-neutral Slate/Zinc foundation with a single calibrated institutional
 ## 3. Typography Rules
 - **Display & UI Sans:** `Geist`, `"PingFang SC"`, `"Microsoft YaHei"`, `"Noto Sans SC"`, sans-serif — Track-tight (`-0.02em`) on headings, hierarchy driven by weight (`600`/`700`) and color contrast rather than oversized fonts.
 - **Body Prose (AI Research Reports):** Relaxed line-height (`1.65`), `14px` base size, max readable width `68ch` for debate and strategy diagnosis text.
-- **Monospace & Financial Numerals:** `JetBrains Mono`, `Geist Mono`, monospace with `font-variant-numeric: tabular-nums` enforced on **every** price, percentage change, volume, P&L, Sharpe ratio, stock ticker, and timestamp.
+- **Financial Numerals:** `.font-num` applies a `JetBrains Mono` / monospace stack and `font-variant-numeric: tabular-nums` to prices, returns, volume, P&L, stock codes, and timestamps. Tailwind pages, `AgentTeamPage.css`, and `StockQuickLookup.css` share the same canvas, surface, border, ink, accent, and A-share colors defined above.
 - **Banned:** `Inter`, generic serif fonts, pure black text, gradient headline text.
 
 ## 4. Component Stylings
@@ -38,13 +38,13 @@ Strict cool-neutral Slate/Zinc foundation with a single calibrated institutional
 - **Loaders:** Skeletal shimmer bars matching chart/table geometry; no generic full-screen spinners.
 
 ## 5. Layout Principles
-- The 4+1 Personal Holdings Guardian Workbench shares one navigation registry between the persistent `224px` desktop sidebar and the mobile dropdown.
-  1. 持仓守护台 (`guardian-home`) — default home for local holdings, evidence freshness, imports, and execution alerts.
-  2. 盘中哨兵与条件单 (`monitor`) — monitoring rules, alerts, and deterministic sell protection.
-  3. AI 投研与个股排雷 (`research-hub`) — team chat and stock research, with streaming preserved during navigation.
-  4. 账本与纪律复盘 (`trade-desk`) — real ledger, discipline journal, and separate paper desk.
-  5. 系统设置 (`settings`) — basic settings, transient model testing, and independent live execution controls.
-- The `56px` desktop utility bar includes global A-share search and host, monitor, and execution status. The mobile header wraps search beneath navigation and status.
+- The 3+1 Unified Workbench uses a single collapsible sidebar and header on desktop and mobile.
+  1. 今日与投研 (`assistant`) opens by default with 今日脉搏, a compact chat history control, and a right pane for holdings and watchlist, stock charts, or research evidence. The chat stays mounted during navigation.
+  2. 我的股票 (`guardian-home`) groups holdings, watchlist, reminders, and protection. Existing monitor links open the protection section.
+  3. 账本与复盘 (`trade-desk`) opens the account ledger and discipline journal.
+  4. The sidebar footer contains the account switcher, 演练沙盒, and 系统设置 (`settings`). Diagnostics and advanced execution controls live in settings. Halted or unresolved execution takes priority above basic settings.
+- The utility bar contains the sidebar toggle and global A-share search. It shows a status action only when real execution, the local service, or the monitor heartbeat needs attention.
+- The Today pane shows triggered events separately from incomplete checks. Candlestick charts use dashed, labeled cost, planned stop-loss, and planned take-profit lines for held stocks.
 - Asymmetric CSS Grid workspaces (`12-column` grid, e.g., `col-span-8` chart + `col-span-4` thesis/controls), collapsing cleanly to single column below `768px`.
 - Max content width `1440px` centered inside the main scrollable viewport (`min-h-[100dvh]`).
 

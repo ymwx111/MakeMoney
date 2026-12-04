@@ -34,7 +34,7 @@ class MonitorRuleFields(BaseModel):
 
 class MonitorRuleCreate(MonitorRuleFields):
     symbol: str
-    rule_type: Literal["PRICE_BELOW", "PRICE_ABOVE", "CHANGE_PCT_BELOW", "CHANGE_PCT_ABOVE"]
+    rule_type: Literal["PRICE_BELOW", "PRICE_ABOVE", "CHANGE_PCT_BELOW", "CHANGE_PCT_ABOVE", "TRAILING_TAKE_PROFIT"]
     threshold: FiniteFloat
     action_side: Literal["BUY", "SELL", "ALERT"]
     cooldown_minutes: NonNegativeInt = 60
@@ -49,6 +49,8 @@ class MonitorRuleCreate(MonitorRuleFields):
 
     @model_validator(mode="after")
     def validate_quantity(self) -> MonitorRuleCreate:
+        if self.rule_type == "TRAILING_TAKE_PROFIT":
+            _validate_trailing_reminder(self.threshold, self.action_side, self.execution_mode)
         if self.action_side in {"BUY", "SELL"} and self.quantity < 100:
             raise ValueError("买卖条件单数量至少为 100 股")
         return self
@@ -58,8 +60,17 @@ class MonitorRulePatch(MonitorRuleFields):
     status: Literal["ACTIVE", "PAUSED"] = "ACTIVE"
 
 
+def _validate_trailing_reminder(threshold: float, action_side: str, execution_mode: str) -> None:
+    if action_side != "ALERT" or execution_mode != "NOTIFY_ONLY":
+        raise ValueError("移动回撤提醒只允许发送通知")
+    if not 0 < threshold < 100:
+        raise ValueError("回撤百分比必须大于 0 且小于 100")
+
+
 def _serialize(row: MonitorAlert | MonitorRule) -> dict[str, Any]:
     data = {column.name: getattr(row, column.name) for column in row.__table__.columns}
+    if isinstance(row, MonitorRule) and row.rule_type != "TRAILING_TAKE_PROFIT":
+        data.pop("high_watermark", None)
     for key, value in data.items():
         if isinstance(value, datetime):
             data[key] = value.replace(tzinfo=UTC).isoformat().replace("+00:00", "Z")
@@ -101,7 +112,11 @@ def list_monitor_rules(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
         distance = None
         if row.rule_type.startswith("PRICE_") and price is not None:
             distance = (row.threshold / price - 1) * 100
-        elif row.rule_type.startswith("CHANGE_PCT_") and change_pct is not None:
+        elif row.rule_type == "TRAILING_TAKE_PROFIT":
+            if price is not None and row.high_watermark:
+                drawdown = max(0.0, (1 - price / row.high_watermark) * 100)
+                distance = row.threshold - drawdown
+        elif change_pct is not None and row.rule_type.startswith("CHANGE_PCT_"):
             distance = row.threshold - change_pct
         result.append({
             **_serialize(row),
@@ -134,6 +149,17 @@ def patch_monitor_rule(
         changes = req.model_dump(exclude_unset=True)
         if row.action_side in {"BUY", "SELL"} and changes.get("quantity", 100) < 100:
             raise HTTPException(status_code=422, detail="买卖条件单数量至少为 100 股")
+        if row.rule_type == "TRAILING_TAKE_PROFIT":
+            try:
+                _validate_trailing_reminder(
+                    changes.get("threshold", row.threshold), row.action_side,
+                    changes.get("execution_mode", row.execution_mode),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if changes.get("status") == "ACTIVE" and row.status != "ACTIVE":
+                row.high_watermark = None
+                row.last_triggered_at = None
         for key, value in changes.items():
             setattr(row, key, value)
         db.commit()
@@ -149,8 +175,8 @@ def delete_monitor_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str
 
 
 @monitor_router.post("/scan-now")
-def scan_now(db: Session = Depends(get_db)) -> dict[str, Any]:
-    return scan_monitor_rules(db, force=True)
+def scan_now(reminders_only: bool = False, db: Session = Depends(get_db)) -> dict[str, Any]:
+    return scan_monitor_rules(db, force=True, reminders_only=reminders_only)
 
 
 @monitor_router.get("/alerts")

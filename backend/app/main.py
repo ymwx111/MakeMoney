@@ -13,6 +13,7 @@ from app.api.platform_routes import platform_router
 from app.api.routes import router as api_router
 from app.api.stock_chart import stock_chart_router
 from app.api.team_routes import team_router
+from app.api.agentteams_routes import agentteams_router
 from app.core.database import SessionLocal, bootstrap_database
 from app.core.config import settings
 from app.core.runtime_guard import (
@@ -23,6 +24,7 @@ from app.core.runtime_guard import (
 )
 from app.execution.broker import close_active_bridges
 from app.execution.order_service import recover_pending_intents
+from app.mcp.server import mcp_router
 from app.models.entities import AccountState, WatchlistItem
 from app.scheduler.jobs import scheduler, start_scheduler
 
@@ -105,10 +107,12 @@ app.add_middleware(
 app.include_router(api_router)
 app.include_router(stock_chart_router)
 app.include_router(team_router)
+app.include_router(agentteams_router)
 app.include_router(monitor_router)
 app.include_router(platform_router)
 app.include_router(guardian_router)
 app.include_router(execution_router)
+app.include_router(mcp_router)
 
 
 @app.get("/health")

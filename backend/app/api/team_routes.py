@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import aclosing
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, FiniteFloat, StringConstraints, model_validator
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
+from starlette.types import Send
 
 from app.core.database import get_db
 from app.core.settings_store import get_runtime_settings
+from app.mcp.artifact_bus import artifact_bus
 from app.models.entities import DEFAULT_TEAM_SESSION_TITLE, TeamArtifact, TeamMessage, TeamSession
 from app.quant.daily_rules import AShareCode
+from app.team.agentteams_bridge import stream_agentteams_chat
+from app.team.agentteams_control import is_agentteams_primary_enabled
 from app.team.orchestrator import (
     TEAM_ROSTER,
     serialize_artifact,
@@ -120,6 +126,15 @@ def delete_session(session_id: int, db: Session = Depends(get_db)) -> dict[str, 
     return {"deleted": True}
 
 
+class _ChatStreamingResponse(StreamingResponse):
+    body_iterator: AsyncGenerator[str, None]
+
+    async def stream_response(self, send: Send) -> None:
+        # A disconnect may interrupt the send while frames() is suspended at yield.
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+
 @team_router.post("/sessions/{session_id}/chat")
 def chat(session_id: int, req: TeamChatRequest, db: Session = Depends(get_db)) -> StreamingResponse:
     _get_session_or_404(db, session_id)
@@ -128,19 +143,59 @@ def chat(session_id: int, req: TeamChatRequest, db: Session = Depends(get_db)) -
 
     async def frames():
         with Session(bind=bind) as stream_db:
+            primary = req.workspace and req.run_spec is None and is_agentteams_primary_enabled(stream_db)
             if req.workspace:
-                source = stream_workspace_chat(
-                    stream_db, session_id, req.message, account_id=req.account_id, artifact_id=req.artifact_id,
-                    focus_symbol=req.focus_symbol, focus_days=req.focus_days,
-                    focus_range=req.focus_range.model_dump(mode="json") if req.focus_range else None,
-                    run_spec=req.run_spec, chart_context=req.chart_context, client_request_id=req.client_request_id,
+                options = dict(
+                    account_id=req.account_id, artifact_id=req.artifact_id, focus_symbol=req.focus_symbol,
+                    focus_days=req.focus_days, focus_range=req.focus_range.model_dump(mode="json") if req.focus_range else None,
+                    chart_context=req.chart_context, client_request_id=req.client_request_id,
                 )
+                if primary:
+                    stream_db.rollback()
+                    source = stream_agentteams_chat(stream_db, session_id, req.message, **options)
+                else:
+                    source = stream_workspace_chat(stream_db, session_id, req.message, run_spec=req.run_spec, **options)
             else:
                 source = stream_team_chat(stream_db, session_id, req.message)
-            async for ev in source:
-                yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False, allow_nan=False)}\n\n"
+            subscription_id, queue = artifact_bus.register_stream(session_id, account_id=req.account_id, primary=primary)
+            source_finished = {}
 
-    return StreamingResponse(
+            async def enqueue_chat():
+                done = None
+                try:
+                    async with aclosing(source):
+                        async for ev in source:
+                            if ev["event"] == "done":
+                                done = ev
+                                break
+                            if ev["event"] == "message" and ev["data"].get("sender_role") == "user":
+                                artifact_bus.set_turn_id(session_id, subscription_id, ev["data"]["id"])
+                            elif ev["event"] == "status" and ev["data"].get("turn_id") is not None:
+                                artifact_bus.set_turn_id(session_id, subscription_id, ev["data"]["turn_id"])
+                            if primary and ev["event"] == "message" and ev["data"].get("sender_role") == "manager":
+                                # Queue the reply behind MCP broadcasts already scheduled on this loop.
+                                asyncio.get_running_loop().call_soon(queue.put_nowait, ev)
+                            else:
+                                queue.put_nowait(ev)
+                finally:
+                    artifact_bus.unregister_stream(session_id, subscription_id)
+                    # Already scheduled worker broadcasts must enter the queue before the terminal frame.
+                    loop = asyncio.get_running_loop()
+                    if done is not None:
+                        loop.call_soon(queue.put_nowait, done)
+                    loop.call_soon(queue.put_nowait, source_finished)
+
+            producer = asyncio.create_task(enqueue_chat())
+            try:
+                while (ev := await queue.get()) is not source_finished:
+                    yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False, allow_nan=False)}\n\n"
+                await producer
+            finally:
+                artifact_bus.unregister_stream(session_id, subscription_id)
+                producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+
+    return _ChatStreamingResponse(
         frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},

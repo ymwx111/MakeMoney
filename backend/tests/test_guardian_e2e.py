@@ -129,7 +129,7 @@ class GuardianEndToEndTests(unittest.TestCase):
             fund_flow = stack.enter_context(patch.object(akshare, "stock_fund_flow_individual_hist_em", side_effect=limited))
             client = stack.enter_context(self.running_app())
             with self.sessions() as db:
-                self.assertEqual(db.scalar(text("SELECT version_num FROM alembic_version")), "0006_execution_grants")
+                self.assertEqual(db.scalar(text("SELECT version_num FROM alembic_version")), database.get_head_revision())
             account_id = self.import_holdings(client)
             self.request(client, "POST", "/api/guardian/risk-scan", json={"account_id": account_id})
             overview = self.overview(client, account_id)
