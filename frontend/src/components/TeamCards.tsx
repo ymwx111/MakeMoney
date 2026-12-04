@@ -209,7 +209,7 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                   {data.symbol && (
                     <>
                       <button type="button" className={buttonClass} onClick={() => onOpenStock(data.symbol)}>
-                        打开个股深度排雷 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
+                        查看个股风险 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
                       </button>
                       <WatchlistButton symbol={data.symbol} name={data.name} watchlistSymbols={watchlistSymbols} onChanged={onChanged} />
                     </>
@@ -290,7 +290,7 @@ export function TeamCards({ cards, watchlistSymbols, onOpenStock, onNavigate, on
                   <span className="rounded-md bg-slate-100 px-2 py-1 text-zinc-700">{executionLabels[rule.execution_mode]}</span>
                   <span className="rounded-md bg-blue-50 px-2 py-1 text-[#1D4ED8]">{monitorStatusLabels[rule.status]}</span>
                   <button type="button" className={buttonClass} onClick={() => onNavigate({ tab: 'monitor', monitorSubTab: 'rules' })}>
-                    前往盘中哨兵 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
+                    查看提醒与保护 <ArrowUpRight size={14} strokeWidth={1.5} aria-hidden="true" />
                   </button>
                   {inspect}
                 </div>

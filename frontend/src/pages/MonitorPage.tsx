@@ -18,12 +18,11 @@ const severityStyle: Record<MonitorAlert['severity'], { label: string; color: st
   INFO: { label: '触价提醒', color: 'bg-slate-100 text-zinc-700' },
 }
 
-export function MonitorPage({ initialTab, status, automationEnabled, accountId, monitorHost, onNavigate, onChanged }: {
+export function MonitorPage({ initialTab, status, automationEnabled, accountId, onNavigate, onChanged }: {
   initialTab: MonitorTab
   status: MonitorStatus | null
   automationEnabled: boolean | undefined
   accountId?: number
-  monitorHost?: { heartbeat: string | null; status: string }
   onNavigate?: RouteNavigate
   onChanged: () => void
 }) {
@@ -100,7 +99,7 @@ export function MonitorPage({ initialTab, status, automationEnabled, accountId, 
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <h1 className="text-xl font-semibold tracking-tight">盘中哨兵与条件单</h1>
+        <h1 className="text-xl font-semibold tracking-tight">提醒与保护</h1>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={scan} disabled={busy} className={secondaryButton}>
             <RefreshCw size={15} strokeWidth={1.5} aria-hidden="true" /> 立即巡检一次
@@ -118,9 +117,6 @@ export function MonitorPage({ initialTab, status, automationEnabled, accountId, 
           <span className={`size-1.5 rounded-full ${live ? 'bg-[#1D4ED8] motion-safe:animate-pulse' : 'bg-zinc-400'}`} aria-hidden="true" /> <span className="font-num">{liveText}</span>
         </span>
         {status && <span className="text-xs text-zinc-600"><span className="font-num font-semibold">{status.active_rules_count}</span> 条条件单监控中</span>}
-        <span className="text-xs text-zinc-600">宿主心跳 {monitorHost?.status === 'OK' ? '正常' : monitorHost?.status === 'STALE' ? '陈旧 · 可能存在覆盖缺口' : '未确认'}
-          {monitorHost?.heartbeat && <time dateTime={monitorHost.heartbeat} className="font-num ml-2">{fmtChinaTime(monitorHost.heartbeat)}</time>}
-        </span>
       </div>
       {failed.length > 0 && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{failed.join('、')}暂未刷新，将自动重试。</p>}
       <div className="grid items-start gap-4 lg:grid-cols-12">
@@ -183,7 +179,7 @@ export function MonitorPage({ initialTab, status, automationEnabled, accountId, 
                     <td className="px-2.5 py-3"><ModeBadge mode={strategy.execution_mode} /></td>
                     <td className="px-2.5 py-3">
                       <span className={strategy.last_signal === 'BUY' ? 'ashare-up' : strategy.last_signal === 'SELL' ? 'ashare-down' : 'text-zinc-600'}>
-                        {{ BUY: '买入', SELL: '卖出', HOLD: '观望', NONE: '暂无信号' }[strategy.last_signal] ?? strategy.last_signal}
+                        {{ BUY: '买入', SELL: '卖出', HOLD: '观望', NONE: '暂无信号' }[strategy.last_signal] ?? '待核对'}
                       </span>
                       {strategy.last_signal_reason && <p className="mt-1 min-w-24 text-zinc-500">{strategy.last_signal_reason}</p>}
                       {strategy.last_checked_at && <time className="font-num mt-1 block whitespace-nowrap text-zinc-500">{fmtChinaTime(strategy.last_checked_at)}</time>}
@@ -339,14 +335,14 @@ function ArmedProtection({ initialAccountId, interval, onChanged }: { initialAcc
       <div className="flex flex-wrap gap-2">
         {accounts.length > 1 && <label className="flex items-center gap-1.5 text-xs text-zinc-600">
           账户范围
-          <select className="max-w-44 rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs" value={accountId ?? ''} onChange={(event) => {
+          <span><select className="max-w-44 rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs" value={accountId ?? ''} onChange={(event) => {
             setConditions(undefined)
             setIntents([])
             setAccountId(event.target.value ? Number(event.target.value) : undefined)
           }}>
             <option value="">全部守护账户</option>
             {accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
-          </select>
+          </select></span>
         </label>}
         <button type="button" className={primaryButton} disabled={busy} onClick={() => setEditor('new')}><Plus size={16} strokeWidth={1.5} aria-hidden="true" /> 配置卖出保护</button>
         <button type="button" disabled={busy || globalHalt} className={`${secondaryButton} border-red-200 text-red-800 hover:bg-red-50`}

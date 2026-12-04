@@ -1,21 +1,20 @@
-import { Briefcase, MessageCircle, Radar, Settings, ShieldCheck } from 'lucide-react'
+import { Briefcase, FlaskConical, MessageCircle, Settings } from 'lucide-react'
 import type { TeamArtifact } from './api/client'
 
 export const NAV_ITEMS = [
-  { id: 'assistant', label: '投研工作台', icon: MessageCircle },
-  { id: 'guardian-home', label: '我的持仓', icon: ShieldCheck },
-  { id: 'monitor', label: '盯盘提醒', icon: Radar },
-  { id: 'trade-desk', label: '账本与复盘', icon: Briefcase },
-  { id: 'settings', label: '系统设置', icon: Settings },
+  { id: 'assistant', label: '投研对话', icon: MessageCircle, placement: 'primary' },
+  { id: 'trade-desk', label: '账本与复盘', icon: Briefcase, placement: 'primary' },
+  { id: 'sandbox', label: '模拟与策略', icon: FlaskConical, placement: 'primary' },
+  { id: 'settings', label: '系统设置', icon: Settings, placement: 'footer' },
 ] as const
 
 export type WorkbenchTab = (typeof NAV_ITEMS)[number]['id']
 export type MonitorTab = 'rules' | 'armed' | 'strategies'
 export type ResearchTab = 'team' | 'stock'
-export type TradeDeskTab = 'ledger' | 'journal' | 'paper'
+export type TradeDeskTab = 'ledger' | 'journal' | 'backtest' | 'strategies' | 'paper'
 
 export interface RouteIntent {
-  tab: WorkbenchTab | 'research-hub'
+  tab: WorkbenchTab | 'guardian-home' | 'monitor' | 'research-hub'
   accountId?: number
   symbol?: string
   researchSubTab?: ResearchTab

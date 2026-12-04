@@ -1,0 +1,65 @@
+.my-stocks-panel { container-type: inline-size; }
+
+.my-stocks-top-bar,
+.my-stocks-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  border-bottom: 1px solid var(--research-border);
+}
+.my-stocks-top-bar { padding: 12px 14px; }
+.my-stocks-actions { padding: 8px 14px; }
+.my-stocks-account-metrics {
+  display: grid;
+  flex: 1 1 320px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+}
+.my-stocks-account-metrics > div {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--research-border);
+}
+.my-stocks-rail {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 10px 14px;
+  scrollbar-width: thin;
+}
+.my-stocks-rail-item {
+  flex: 0 0 auto;
+  align-content: start;
+  min-width: 172px;
+  max-width: 224px;
+  border: 1px solid var(--research-border);
+  border-radius: 9px;
+  padding: 8px 11px;
+  background: #FFFFFF;
+  text-align: left;
+}
+.my-stocks-rail-item:hover { background: #F8FAFC; }
+.my-stocks-rail-item[aria-current="true"] {
+  border-color: #1D4ED8;
+  background: #EFF6FF;
+}
+.my-stocks-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.my-stocks-lower-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+@container (width >= 560px) {
+  .my-stocks-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (width >= 720px) {
+  .my-stocks-lower-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -1,38 +1,60 @@
-import { useEffect, useRef, useState } from 'react'
-import type { CSSProperties, KeyboardEvent, ReactNode } from 'react'
+import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react'
+import type { CSSProperties, KeyboardEvent, MutableRefObject, ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import {
-  ArrowUp, ArrowUpRight, AtSign, Bell, Briefcase, CheckCircle2, ChevronDown, Circle, CircleAlert,
-  CandlestickChart, ChartNoAxesCombined, ClipboardList, Filter, FlaskConical, FolderOpen, LineChart, MessageSquare,
-  PanelLeft, Pin, PinOff, Plus, Radar, ShieldCheck, Sparkles, Square, Trash2, TrendingUp, Users, Wrench, X,
+  ArrowUp, ArrowUpRight, AtSign, Bell, Briefcase, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleAlert,
+  CandlestickChart, ChartNoAxesCombined, ClipboardList, Filter, FlaskConical, FolderOpen, LineChart,
+  Maximize2, Minimize2, Pin, PinOff, Radar, ShieldCheck, Sparkles, Square, TrendingUp, Users, Wrench, X,
 } from 'lucide-react'
 import {
-  api, type TeamArtifact, type TeamCard, type TeamMessage, type TeamPlanEvent, type TeamRosterResponse,
-  type TeamSession, type TeamSessionDetail, type ChartContext, type GuardianAccount, type TeamChatOptions,
+  api, isCloudMode, type ExecutionStatus, type MonitorStatus, type AgentTeamsStatus, type TeamArtifact, type TeamCard, type TeamMessage, type TeamPlanEvent, type TeamRosterResponse,
+  type TeamSession, type TeamSessionDetail, type ChartContext, type GuardianAccount, type GuardianTodayResponse, type LiveQuoteTick, type LiveQuotesResponse, type TeamChatOptions,
 } from '../api/client'
+import { cloudLlmUpdated, cloudStoragePrefix, isCloudLlmConfigured } from '../api/cloudStore'
 import { MarkdownView } from '../components/MarkdownView'
 import { TeamArtifactDialog, TeamCards } from '../components/TeamCards'
 import { WorkbenchDialog } from '../components/WorkbenchDialog'
 import { secondaryButton } from '../components/workbenchStyles'
-import { NAV_ITEMS, type RouteNavigate } from '../navigation'
-import { EmptyResearchEvidence, ResearchEvidence, evidenceLabels, isResearchArtifact, type ResearchViewOptions } from '../components/ResearchEvidence'
+import type { RouteNavigate } from '../navigation'
+import { ResearchEvidence, evidenceLabels, isResearchArtifact, type ResearchViewOptions } from '../components/ResearchEvidence'
 import { asRecord, numberValue, type ResearchRow } from '../components/ResearchChart'
 import { StockQuickLookup, StockQuickProfile, type QuickStock } from '../components/StockQuickLookup'
-import { QuickPriceChart, type PriceRange } from '../components/QuickPriceChart'
+import { defaultChartPeriod, QuickPriceChart, type ChartPeriod, type PriceRange } from '../components/QuickPriceChart'
+import { MarketOverviewCard } from '../components/MarketOverviewCard'
+import { TodayHoldingRisk, useTodayEvents } from '../components/TodayPulsePanel'
+import { humanizeStatusText } from '../humanize'
 import './AgentTeamPage.css'
+
+const MyStocksPanel = lazy(() => import('./MyStocksPage').then(module => ({ default: module.MyStocksPanel })))
+
+export interface TeamSessionSidebarState {
+  sessions: TeamSession[]
+  activeSessionId?: number
+  activeTitle?: string
+  busy: boolean
+}
+
+export interface AgentTeamActions {
+  newSession: () => void
+  selectSession: (id: number) => void
+  requestDeleteSession: (session: TeamSession) => void
+}
 
 interface AgentTeamPageProps {
   watchlistSymbols: Set<string>
   onOpenStock: (symbol: string) => void
   onNavigate: RouteNavigate
   onChanged: () => void | Promise<void>
+  actionsRef?: MutableRefObject<AgentTeamActions | null>
+  onSessionsChange?: (state: TeamSessionSidebarState) => void
 }
 
 type Task = TeamPlanEvent['tasks'][number] & { status: 'pending' | 'running' | 'done' | 'error'; summary?: string }
 
 const agents = {
-  manager: { name: '投研经理 · CIO', icon: Users, color: 'bg-blue-50 text-[#1D4ED8]' },
+  manager: { name: '投研经理', icon: Users, color: 'bg-blue-50 text-[#1D4ED8]' },
   tech_analyst: { name: '行情与技术专家', icon: LineChart, color: 'bg-slate-100 text-slate-700' },
-  screener_agent: { name: '选股与排雷专家', icon: Filter, color: 'bg-amber-50 text-amber-800' },
+  screener_agent: { name: '选股与风险专家', icon: Filter, color: 'bg-amber-50 text-amber-800' },
   strategy_agent: { name: '策略与回测专家', icon: FlaskConical, color: 'bg-teal-50 text-teal-800' },
   risk_officer: { name: '多空与风控官', icon: ShieldCheck, color: 'bg-rose-50 text-rose-700' },
 }
@@ -47,6 +69,11 @@ const toolNames: Record<string, string> = {
   daily: '读取日线和计算指标', compare: '对齐可比交易区间', strategy_draft: '整理策略条件',
   events: '查询已记录事项', portfolio: '核对持仓和风险资料', reminder: '整理提醒条件', holding: '整理持仓记录',
   explain: '解释概念', needs_symbol: '核对证券', needs_rules: '核对研究规则', evidence: '核对原工件',
+  lookup_stock: '检索证券', get_live_quote: '读取实时行情', get_intraday_chart: '查看分时走势',
+  get_daily_bars_and_stats: '读取日线与区间统计', compare_stocks: '比较证券', run_event_study: '运行事件研究',
+  run_strategy_backtest: '运行策略回测', get_market_radar: '读取市场雷达', get_stock_risk_and_news: '核对风险与资讯',
+  get_portfolio_and_journal: '核对持仓与投研日志', draft_action: '生成工作台操作草稿',
+  present_canvas_view: '生成结构化画布视图',
 }
 
 const starters = [
@@ -56,9 +83,14 @@ const starters = [
   { icon: ShieldCheck, label: '查持仓', prompt: '我的持仓有哪些资料要核对？' },
 ]
 
-const mentions = [
+const offlineMentions = [
   { alias: '@行情专家', role: 'tech_analyst' }, { alias: '@选股专家', role: 'screener_agent' },
   { alias: '@策略专家', role: 'strategy_agent' }, { alias: '@风控官', role: 'risk_officer' },
+]
+
+const agentTeamsMentions = [
+  { alias: '@行情分析师', role: 'market-analyst' }, { alias: '@量化研究员', role: 'quant-researcher' },
+  { alias: '@风控与持仓顾问', role: 'risk-portfolio-advisor' },
 ]
 
 const artifactTypes: Record<string, { label: string; icon: typeof LineChart }> = {
@@ -78,28 +110,62 @@ const taskStates = {
 }
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : '请求失败，请稍后重试'
+  return error instanceof Error ? humanizeStatusText(error.message) : '请求失败，请稍后重试'
 }
 
-function useResponsivePane(query: string) {
-  const [open, setOpen] = useState(() => window.matchMedia(query).matches)
+function useMediaMatch(query: string) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
   useEffect(() => {
     const media = window.matchMedia(query)
-    const update = () => setOpen(media.matches)
+    const update = () => setMatches(media.matches)
     media.addEventListener('change', update)
     return () => media.removeEventListener('change', update)
   }, [query])
-  return [open, setOpen] as const
+  return matches
 }
 
-type LookupView = { stock: QuickStock; days: number; line?: boolean; open: boolean }
-type SavedResearchView = Record<number, { pin?: number; lookup?: LookupView; selections?: Record<number, ChartContext>; options?: Record<number, ResearchViewOptions> }>
-const viewStorageKey = 'makemoney:research-view'
-const activeSessionStorageKey = 'makemoney:research-session'
+type CanvasLayout = 'closed' | 'split' | 'full'
+type CanvasMode = 'live' | 'lookup'
+type MonitorTab = 'market' | 'holdings' | 'alerts'
+export type PortfolioRequest = {
+  tab: Exclude<MonitorTab, 'market'>
+  symbol?: string
+  protection?: boolean
+  armed?: boolean
+  nonce: number
+}
+
+const monitorTitles = { market: 'A 股大盘', holdings: '我的持仓', alerts: '提醒与规则' }
+const monitorTabs: MonitorTab[] = ['market', 'holdings', 'alerts']
+type IndependentLookup = { stock: QuickStock; period: ChartPeriod; line: boolean }
+type SavedResearchView = Record<number, { pin?: number; selections?: Record<number, ChartContext>; options?: Record<number, ResearchViewOptions> }>
+const researchStoragePrefix = isCloudMode ? cloudStoragePrefix : 'makemoney:'
+const viewStorageKey = researchStoragePrefix + 'research-view'
+const activeSessionStorageKey = researchStoragePrefix + 'research-session'
+const canvasLayoutStorageKey = researchStoragePrefix + 'canvas-layout'
+const lookupStorageKey = researchStoragePrefix + 'lookup-stock'
 const wideQuery = '(min-width: 1080px)'
-const quickPicks: QuickStock[] = [
-  { name: '贵州茅台', symbol: '600519' }, { name: '宁德时代', symbol: '300750' }, { name: '招商银行', symbol: '600036' },
-]
+
+function readCanvasLayout(): CanvasLayout {
+  try {
+    const value = localStorage.getItem(canvasLayoutStorageKey)
+    if (value === 'closed' || value === 'split' || value === 'full') return value
+  } catch { /* Browser storage is optional. */ }
+  return 'split'
+}
+
+function readSavedLookup(): IndependentLookup | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(lookupStorageKey) ?? 'null') as Partial<IndependentLookup> | null
+    if (typeof saved?.stock?.symbol !== 'string' || !/^\d{6}$/.test(saved.stock.symbol)) return null
+    const { stock, period } = saved
+    return {
+      stock: { symbol: stock.symbol, name: typeof stock.name === 'string' ? stock.name : '' },
+      period: period && ['1d', '5d', 20, 60, 120, 250].includes(period) ? period : defaultChartPeriod(),
+      line: saved.line === true,
+    }
+  } catch { return null }
+}
 
 function readSavedViews(): SavedResearchView {
   try { return JSON.parse(localStorage.getItem(viewStorageKey) ?? '{}') ?? {} }
@@ -160,27 +226,27 @@ function ChatMessage({ message, evidence, scopeHidden, onEvidence, onConfirm, on
     <article className={`flex min-w-0 ${user ? 'justify-end' : 'justify-start'}`}>
       <div className={`min-w-0 space-y-2 ${user ? 'max-w-[90%]' : 'w-full'}`}>
         <header className={`flex flex-wrap items-center gap-2 ${user ? 'justify-end' : ''}`}>
-          {user ? <span className="text-xs font-semibold text-zinc-600">你</span> : (
-            <span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold ${color}`}>
-              <Icon size={14} strokeWidth={1.5} aria-hidden="true" /> {message.sender_name}
+          {user ? <span className="text-[13px] font-semibold text-zinc-600">你</span> : (
+            <span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] font-semibold ${color}`}>
+            <Icon size={14} strokeWidth={1.5} aria-hidden="true" /> {humanizeStatusText(message.sender_name)}
             </span>
           )}
-          <time dateTime={message.created_at} className="font-num text-xs text-zinc-500">
+          <time dateTime={message.created_at} className="font-num text-[13px] text-zinc-500">
             {new Date(message.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}
           </time>
         </header>
-        <div className={`space-y-3 rounded-xl border border-zinc-200 px-3.5 py-3 sm:px-4 ${user ? 'bg-[#EFF6FF]' : 'bg-white'}`}>
-          <div className="font-num"><MarkdownView text={message.content.replace(/\bPAPER_MANUAL\b/g, '人工确认模拟账本')} /></div>
+        <div className={`research-message space-y-3 rounded-xl border border-zinc-200 ${user ? 'bg-[#EFF6FF]' : 'bg-white'}`}>
+          <div className="research-message-prose"><MarkdownView text={user ? message.content : humanizeStatusText(message.content.replace(/\bPAPER_MANUAL\b/g, '人工确认模拟账本'))} /></div>
           {visibleCalls.length > 0 && (
             <div className="space-y-1.5">
               {visibleCalls.map((call, index) => (
-                <details key={`${call.tool}-${index}`} className="group text-xs text-zinc-600">
+                <details key={`${call.tool}-${index}`} className="group text-[13px] text-zinc-600">
                   <summary className="inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md border border-zinc-200 bg-slate-50 px-2 py-1.5 focus-visible:outline-2 focus-visible:outline-[#1D4ED8] [&::-webkit-details-marker]:hidden">
-                    <Wrench size={13} strokeWidth={1.5} aria-hidden="true" /> {toolNames[call.tool] || call.tool}
+                    <Wrench size={13} strokeWidth={1.5} aria-hidden="true" /> {toolNames[call.tool] || '研究工具'}
                     <ChevronDown size={13} strokeWidth={1.5} className="group-open:rotate-180" aria-hidden="true" />
                   </summary>
                   <div className="mt-1 border-l border-zinc-200 px-2 py-1 leading-relaxed">
-                    <p className="font-num whitespace-pre-wrap break-words">{call.summary}</p>
+                    <p className="font-num whitespace-pre-wrap break-words">{humanizeStatusText(call.summary)}</p>
                   </div>
                 </details>
               ))}
@@ -195,7 +261,7 @@ function ChatMessage({ message, evidence, scopeHidden, onEvidence, onConfirm, on
             <button type="button" onClick={() => onEvidence(artifact)}><ChartNoAxesCombined size={16} />
               <span><strong>查看本轮图表</strong><small>{evidenceLabels[artifact.payload.kind] || '研究依据'} · {artifact.title}</small></span><ArrowUpRight size={15} />
             </button>
-            <ResearchAction artifact={artifact} onConfirm={onConfirm} onNavigate={actions.onNavigate} />
+            {artifact.payload.mcp_tool !== 'draft_action' && <ResearchAction artifact={artifact} onConfirm={onConfirm} onNavigate={actions.onNavigate} />}
             {typeof artifact.payload.selected_trade?.date === 'string' && <div className="research-inline-controls">
               <button type="button" className="research-secondary" onClick={() => onEvidenceSelection(artifact, { date: artifact.payload.selected_trade.date, metric: '成交记录' })}>定位成交 · {artifact.payload.selected_trade.date}</button>
             </div>}
@@ -264,6 +330,7 @@ function ResearchAction({ artifact, onConfirm, onNavigate }: {
         {reminder ? <>
           <label>{changeRule ? '相对昨收涨跌幅（%）' : '触发阈值'}<input type="number" step="any" required value={threshold} onChange={event => setThreshold(event.target.value)} /></label>
           <p>生效后触发时仅提醒。</p>
+          {typeof preview.note === 'string' && preview.note && <p>{preview.note}</p>}
         </> : <>
           <label>数量（股）<input type="number" min="1" required value={quantity} onChange={event => setQuantity(event.target.value)} /></label>
           <label>成本（元／股，可留空）<input type="number" min="0" step="any" value={cost} onChange={event => setCost(event.target.value)} /></label>
@@ -276,20 +343,36 @@ function ResearchAction({ artifact, onConfirm, onNavigate }: {
   </section>
 }
 
-export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigate, onChanged, accounts, unreadAlerts, statusControl, onMonitorChanged, onAccountsChanged, stockRequest, renderStockTools, watchlistStocks }: AgentTeamPageProps & {
+export function AgentTeamPage({ active, actionsRef, onSessionsChange, watchlistSymbols, onOpenStock, onNavigate, onChanged, accounts, accountId, onAccountChange, today, liveToday, todayError, onTodayChanged, onAccountsChanged, stockRequest, renderStockTools, watchlistStocks: watchlist,
+  liveQuotes, liveSymbols, accountsError, execution, monitorStatus, monitorEnabled, onOpenAddAccount, onRefreshAccounts,
+  onExecutionChanged, portfolioRequest }: AgentTeamPageProps & {
   active: boolean
   accounts: GuardianAccount[]
-  unreadAlerts: number
-  statusControl: ReactNode
-  onMonitorChanged: () => void
-  onAccountsChanged: () => void | Promise<void>
+  accountId?: number
+  onAccountChange: (id: number) => void
+  today?: GuardianTodayResponse
+  liveToday?: GuardianTodayResponse
+  todayError?: string
+  onTodayChanged: () => void | Promise<void>
+  accountsError: string
+  execution: ExecutionStatus | null
+  monitorStatus?: MonitorStatus | null
+  monitorEnabled?: boolean
+  onOpenAddAccount: () => void
+  onRefreshAccounts: () => Promise<void>
+  onExecutionChanged: () => void | Promise<unknown>
+  portfolioRequest?: PortfolioRequest
+  onAccountsChanged: (selectedId?: number) => void | Promise<void>
   stockRequest?: QuickStock & { nonce: number }
   renderStockTools?: (symbol: string, accountId?: number, name?: string) => ReactNode
   watchlistStocks?: QuickStock[]
+  liveQuotes: LiveQuotesResponse['quotes']
+  liveSymbols: Set<string>
 }) {
   const [opened, setOpened] = useState(active)
   const [roster, setRoster] = useState<TeamRosterResponse | null>(null)
-  const [rosterError, setRosterError] = useState('')
+  const [agentTeamsStatus, setAgentTeamsStatus] = useState<AgentTeamsStatus>()
+  const [cloudConfigured, setCloudConfigured] = useState(() => isCloudMode && isCloudLlmConfigured())
   const [sessions, setSessions] = useState<TeamSession[]>([])
   const [room, setRoom] = useState<TeamSessionDetail | null>(null)
   const [sessionBusy, setSessionBusy] = useState(true)
@@ -301,11 +384,19 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const [draft, setDraft] = useState('')
   const [mentionCaret, setMentionCaret] = useState<number | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
-  const [leftOpen, setLeftOpen] = useResponsivePane(wideQuery)
-  const [wide] = useResponsivePane(wideQuery)
-  const [analysisWidth, setAnalysisWidth] = useState(52)
+  const wide = useMediaMatch(wideQuery)
+  const [canvasLayout, setCanvasLayout] = useState<CanvasLayout>(readCanvasLayout)
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>('lookup')
+  const [monitorTab, setMonitorTab] = useState<MonitorTab>('market')
+  const [portfolioFocus, setPortfolioFocus] = useState<PortfolioRequest>()
+  const [lookupState, setLookupState] = useState<IndependentLookup | null>(readSavedLookup)
+  const [attachedStock, setAttachedStock] = useState<QuickStock & Pick<TeamChatOptions, 'focus_days' | 'focus_range'>>()
+  const [unseenArtifact, setUnseenArtifact] = useState<TeamArtifact>()
+  const [mobilePane, setMobilePane] = useState<'chat' | 'analysis'>('chat')
+  const [analysisWidth, setAnalysisWidth] = useState(50)
   const [stockToolsOpen, setStockToolsOpen] = useState(false)
   const [quickRange, setQuickRange] = useState<PriceRange>()
+  const [chartQuote, setChartQuote] = useState<LiveQuoteTick>()
   const [manualArtifactId, setManualArtifactId] = useState<number>()
   const [selectedAccountId, setSelectedAccountId] = useState<number>()
   const [chartContext, setChartContext] = useState<{ artifactId: number; context: ChartContext }>()
@@ -320,59 +411,112 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   const messagesRef = useRef<HTMLDivElement>(null)
   const followMessages = useRef(true)
   const composer = useRef<HTMLTextAreaElement>(null)
-  const evidenceHeader = useRef<HTMLHeadingElement>(null)
+  const liveTab = useRef<HTMLButtonElement>(null)
   const analysisScroll = useRef<HTMLDivElement>(null)
   const splitterOrigin = useRef<{ start: number; width: number; total: number }>()
   const handledStockRequest = useRef<number>()
-  const queuedStock = useRef<QuickStock>()
-  const lookupRevision = useRef(0)
+  const handledPortfolioRequest = useRef<number>()
 
   const canSend = !sessionBusy && !streaming
-  const canCompose = canSend && recoverySessionId === null
+  const canCompose = canSend && recoverySessionId === null && (!isCloudMode || cloudConfigured)
   const canStop = streaming && !!stream.current && !stream.current.signal.aborted
   const activeSession = room?.session
   const viewId = activeSession?.id ?? 0
-  const lookup = views[viewId]?.lookup
-  const visibleStock = lookup?.open ? lookup.stock : undefined
+  const lookupStock = lookupState?.stock
+  const lookupPeriod = lookupState?.period ?? defaultChartPeriod()
+  const todaySnapshot = liveToday ?? today
+  const lookupHolding = todaySnapshot?.holdings.find(holding => holding.symbol === lookupStock?.symbol)
+  const holdingBySymbol = new Map(todaySnapshot?.holdings.map(holding => [holding.symbol, holding]))
+  const watchlistStocks = watchlist ?? []
   const research = (room?.artifacts ?? []).filter(isResearchArtifact)
-  const latest = research.reduce<TeamArtifact | undefined>((previous, candidate) => !previous || artifactTurn(candidate) > artifactTurn(previous) || (artifactTurn(candidate) === artifactTurn(previous) && candidate.id > previous.id) ? candidate : previous, undefined)
+  const latest = isCloudMode ? research[research.length - 1] : research.reduce<TeamArtifact | undefined>((previous, candidate) => !previous || artifactTurn(candidate) > artifactTurn(previous) || (artifactTurn(candidate) === artifactTurn(previous) && candidate.id > previous.id) ? candidate : previous, undefined)
   const pinnedId = activeSession ? views[activeSession.id]?.pin : undefined
+  const analysisVisible = wide ? canvasLayout !== 'closed' : mobilePane === 'analysis'
+  const canvasStateRef = useRef({ analysisVisible, canvasMode, pinnedId, manualArtifactId })
+  canvasStateRef.current = { analysisVisible, canvasMode, pinnedId, manualArtifactId }
   const current = research.find(artifact => artifact.id === (manualArtifactId ?? pinnedId)) ?? latest
+  const orderedResearch = isCloudMode ? research : [...research].sort((a, b) => a.id - b.id)
+  const currentIndex = orderedResearch.findIndex(item => item.id === current?.id)
+  const liveCanvasOpen = analysisVisible && canvasMode === 'live'
+  const monitorOpen = analysisVisible && canvasMode === 'lookup' && !lookupStock
+  const marketOpen = monitorOpen && monitorTab === 'market'
+  const portfolioOpen = monitorOpen && monitorTab !== 'market'
+  const analysisContent = canvasMode === 'lookup' ? lookupStock?.symbol ?? monitorTab : current?.id
+  const todayEvents = useTodayEvents(today, onTodayChanged)
+  const eventCount = todayEvents.events.length
+  const eventBadge = eventCount > 0 && <span className="today-event-count font-num" aria-label={eventCount + ' 条待处理事项'}>{eventCount}</span>
   const activeScope = current ? artifactScope(current) : null
   const canOpenCurrent = activeScope === null || activeScope === selectedAccountId
   const artifactStock = canOpenCurrent ? stockInArtifact(current) : undefined
-  const relatedStock = artifactStock ? [lookup?.stock, ...(watchlistStocks ?? []), ...quickPicks].find(stock => stock?.symbol === artifactStock.symbol && stock.name) ?? artifactStock : lookup?.stock
+  const relatedStock = artifactStock ? [lookupStock, holdingBySymbol.get(artifactStock.symbol), ...watchlistStocks].find(stock => stock?.symbol === artifactStock.symbol && stock.name) ?? artifactStock : undefined
   const stockNote = current?.payload.kind === 'explanation' && canOpenCurrent ? artifactStock : undefined
-  const preservedChart = stockNote && current && !visibleStock ? research.reduce<TeamArtifact | undefined>((candidate, item) => {
+  const preservedChart = stockNote && current ? research.reduce<TeamArtifact | undefined>((candidate, item) => {
     const payload = asRecord(item.payload.result ?? item.payload)
     return item.id < current.id && (!candidate || item.id > candidate.id) && artifactScope(item) === activeScope &&
       stockInArtifact(item)?.symbol === stockNote.symbol && Array.isArray(payload.bars) && payload.bars.length ? item : candidate
   }, undefined) : undefined
   const legacyArtifacts = (room?.artifacts ?? []).filter(artifact => !isResearchArtifact(artifact))
+  const sessionMcpArtifacts = research.filter(artifact => artifact.payload.mcp_tool && artifactTurn(artifact) === 0 &&
+    (artifactScope(artifact) === null || artifactScope(artifact) === selectedAccountId))
   const mentionMatch = mentionCaret === null ? null : mentionAtCaret.exec(draft.slice(0, mentionCaret))
+  const mentions = isCloudMode ? [{ alias: '@投研经理', role: 'manager' }, ...agentTeamsMentions]
+    : agentTeamsStatus?.primary_enabled || agentTeamsStatus?.connected ? [
+    ...agentTeamsMentions,
+    ...(agentTeamsStatus?.workers ?? []).filter(worker => !agentTeamsMentions.some(mention => mention.role === worker.name))
+      .map(worker => ({ alias: `@${worker.name}`, role: worker.name })),
+  ] : [...agentTeamsMentions, ...offlineMentions]
   const matchingMentions = mentionMatch ? mentions.filter(({ alias }) => alias.startsWith(mentionMatch[0])) : []
   const selectedMention = matchingMentions.length ? matchingMentions[mentionIndex % matchingMentions.length] : undefined
   const evidenceByMessage = new Map<number, TeamArtifact[]>()
   let turnId: number | undefined
   for (const message of room?.messages ?? []) {
     if (message.sender_role === 'user') turnId = message.id
-    else if (message.sender_role === 'manager') {
+    else if (isCloudMode || message.sender_role === 'manager') {
       const savedTurn = message.tool_calls.find(call => call.turn_id != null)?.turn_id ?? turnId
       evidenceByMessage.set(message.id, research.filter(artifact => artifactTurn(artifact) === savedTurn))
     }
   }
+
+  if (actionsRef) actionsRef.current = {
+    newSession: () => { showChat(); void newSession() },
+    selectSession: (id) => { showChat(); void selectSession(id) },
+    requestDeleteSession: (session) => { setError(''); setDeleteTarget(session) },
+  }
+
+  useEffect(() => {
+    onSessionsChange?.({
+      sessions,
+      activeSessionId: activeSession?.id,
+      activeTitle: activeSession ? humanizeStatusText(activeSession.title) : undefined,
+      busy: !canSend,
+    })
+  }, [onSessionsChange, sessions, activeSession?.id, activeSession?.title, canSend])
 
   useEffect(() => {
     if (active) setOpened(true)
   }, [active])
 
   useEffect(() => {
+    if (!isCloudMode) return
+    const refresh = () => setCloudConfigured(isCloudLlmConfigured())
+    refresh()
+    window.addEventListener(cloudLlmUpdated, refresh)
+    window.addEventListener('storage', refresh)
+    window.addEventListener('focus', refresh)
+    return () => {
+      window.removeEventListener(cloudLlmUpdated, refresh)
+      window.removeEventListener('storage', refresh)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [active])
+
+  useEffect(() => {
     if (!active) return
     const controller = new AbortController()
-    setRosterError('')
-    api.getTeamRoster(controller.signal).then(setRoster).catch((err) => {
-      if (!controller.signal.aborted) setRosterError(errorMessage(err))
-    })
+    api.getTeamRoster(controller.signal).then(setRoster).catch(() => {})
+    api.getAgentTeamsStatus(controller.signal).then(status => {
+      if (!controller.signal.aborted) setAgentTeamsStatus(status)
+    }).catch(() => {})
     return () => controller.abort()
   }, [active])
 
@@ -404,7 +548,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   useEffect(() => {
     const pane = messagesRef.current
     if (active && pane && followMessages.current && room?.messages.length) pane.scrollTop = pane.scrollHeight
-  }, [active, room?.messages, activity, streaming])
+  }, [active, room?.messages, activity, streaming, wide, mobilePane, canvasLayout])
 
   useEffect(() => {
     if (activeSession?.id) roomPreference(activeSession.id)
@@ -412,7 +556,19 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
 
   useEffect(() => {
     if (analysisScroll.current) analysisScroll.current.scrollTop = 0
-  }, [visibleStock?.symbol ?? current?.id, activeSession?.id])
+  }, [analysisContent, canvasMode])
+
+  useEffect(() => {
+    try { localStorage.setItem(canvasLayoutStorageKey, canvasLayout) }
+    catch { /* Browser storage is optional. */ }
+  }, [canvasLayout])
+
+  useEffect(() => {
+    try {
+      if (lookupState) localStorage.setItem(lookupStorageKey, JSON.stringify(lookupState))
+      else localStorage.removeItem(lookupStorageKey)
+    } catch { /* Browser storage is optional. */ }
+  }, [lookupState])
 
   useEffect(() => {
     if (views === persistedViews.current) return
@@ -426,42 +582,47 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     persistedViews.current = views
   }, [views])
 
-  function showStock(stock: QuickStock) {
-    if (sessionBusy) {
-      queuedStock.current = stock
-      return
+  function openCanvas(mode: CanvasMode) {
+    setCanvasLayout(layout => layout === 'closed' ? 'split' : layout)
+    setCanvasMode(mode)
+    setMobilePane('analysis')
+  }
+
+  function openLookupStock(stock: QuickStock) {
+    setPortfolioFocus(undefined)
+    setLookupState(previous => previous?.stock.symbol === stock.symbol
+      ? { ...previous, stock: { ...stock, name: stock.name || previous.stock.name } }
+      : { stock, period: defaultChartPeriod(), line: false })
+    if (stock.symbol !== lookupStock?.symbol) {
+      setQuickRange(undefined)
+      setChartQuote(undefined)
+      setStockToolsOpen(false)
     }
-    lookupRevision.current++
+    openCanvas('lookup')
+  }
+
+  function openMonitorTab(tab: MonitorTab) {
+    setMonitorTab(tab)
+    setPortfolioFocus(undefined)
+    setLookupState(null)
     setStockToolsOpen(false)
-    setChartContext(undefined)
-    if (stock.symbol !== visibleStock?.symbol) setQuickRange(undefined)
-    setManualArtifactId(undefined)
-    setViews(previous => {
-      const saved = previous[viewId]
-      const prior = saved?.lookup?.stock.symbol === stock.symbol ? saved.lookup : undefined
-      return { ...previous, [viewId]: { ...saved, pin: undefined, lookup: { stock, days: prior?.days ?? 60, line: prior?.line, open: true } } }
-    })
-    if (analysisScroll.current) analysisScroll.current.scrollTop = 0
+    setQuickRange(undefined)
+    setChartQuote(undefined)
+    openCanvas('lookup')
   }
 
   useEffect(() => {
-    if (!active || sessionBusy) return
-    if (stockRequest && handledStockRequest.current !== stockRequest.nonce) {
-      handledStockRequest.current = stockRequest.nonce
-      showStock({ symbol: stockRequest.symbol, name: stockRequest.name })
-    } else if (queuedStock.current) showStock(queuedStock.current)
-    queuedStock.current = undefined
-  }, [active, stockRequest, sessionBusy])
+    if (!active || !stockRequest || handledStockRequest.current === stockRequest.nonce) return
+    handledStockRequest.current = stockRequest.nonce
+    openLookupStock({ symbol: stockRequest.symbol, name: stockRequest.name })
+  }, [active, stockRequest])
 
-  function showResearch(id: number) {
-    setViews(previous => {
-      const saved = previous[id]
-      if (!saved?.lookup?.open) return previous
-      return { ...previous, [id]: { ...saved, lookup: { ...saved.lookup, open: false } } }
-    })
-    setStockToolsOpen(false)
-    setQuickRange(undefined)
-  }
+  useEffect(() => {
+    if (!active || !portfolioRequest || handledPortfolioRequest.current === portfolioRequest.nonce) return
+    handledPortfolioRequest.current = portfolioRequest.nonce
+    openMonitorTab(portfolioRequest.tab)
+    setPortfolioFocus(portfolioRequest)
+  }, [active, portfolioRequest])
 
   function enterRoom(next: TeamSessionDetail | null) {
     followMessages.current = true
@@ -470,14 +631,12 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     setThought('')
     setDraft('')
     setChartContext(undefined)
+    setAttachedStock(undefined)
     setManualArtifactId(undefined)
+    setUnseenArtifact(undefined)
     setSelectedAccountId(undefined)
-    lookupRevision.current++
-    setQuickRange(undefined)
-    setStockToolsOpen(false)
     setMentionCaret(null)
     setRecoverySessionId(null)
-    if (!wide) setLeftOpen(false)
   }
 
   async function sessionAction(work: (signal: AbortSignal) => Promise<void>) {
@@ -536,12 +695,12 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     const { signal } = controller
     const lastSavedMessageId = room?.messages.reduce((last, item) => Math.max(last, item.id), 0) ?? 0
     const attachedContext = chartContext
-    const sentRevision = lookupRevision.current
     const requestOptions: TeamChatOptions = {
       workspace: true,
       account_id: selectedAccountId,
-      ...(visibleStock && !attachedContext ? { focus_symbol: visibleStock.symbol, focus_days: lookup?.days, focus_range: quickRange } : {}),
-      ...(!visibleStock && canOpenCurrent && current && current.id !== latest?.id ? { artifact_id: current.id } : {}),
+      focus_symbol: attachedStock?.symbol,
+      ...(attachedStock && !attachedContext ? { focus_days: attachedStock.focus_days, focus_range: attachedStock.focus_range } : {}),
+      ...(!attachedStock && canOpenCurrent && current && current.id !== latest?.id ? { artifact_id: current.id } : {}),
       client_request_id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       ...(attachedContext ? { artifact_id: attachedContext.artifactId, chart_context: attachedContext.context } : {}),
       ...options,
@@ -549,17 +708,27 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     let id = activeSession?.id
     let completed = false
     let failure = ''
-    const followArtifact = (artifact: TeamArtifact) => {
-      if (id === undefined || lookupRevision.current !== sentRevision || !isResearchArtifact(artifact)) return
-      if (visibleStock && artifact.payload.kind === 'explanation' && stockInArtifact(artifact)?.symbol === visibleStock.symbol) return
-      showResearch(id)
+    const followedArtifacts = new Set<number>()
+    const handleIncomingArtifact = (artifact: TeamArtifact) => {
+      if (id === undefined || followedArtifacts.has(artifact.id) || !isResearchArtifact(artifact)) return
+      followedArtifacts.add(artifact.id)
+      const live = canvasStateRef.current
+      if (live.pinnedId || (live.analysisVisible && live.canvasMode === 'lookup')) {
+        setUnseenArtifact(artifact)
+        return
+      }
+      if (!live.analysisVisible) {
+        canvasStateRef.current = { ...live, analysisVisible: true, canvasMode: 'live', manualArtifactId: undefined }
+        openCanvas('live')
+      }
+      if (live.manualArtifactId !== undefined) setManualArtifactId(undefined)
+      setUnseenArtifact(undefined)
     }
     setStreaming(true)
     setError('')
     setMentionCaret(null)
     setTasks([])
     setThought('')
-    setManualArtifactId(undefined)
     setActivity('投研经理正在安排任务')
 
     try {
@@ -611,7 +780,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
               (data.tool === 'manage_watchlist' && ['add', 'remove'].includes(data.data?.action)))) onChanged()
             break
           case 'artifact':
-            followArtifact(data as TeamArtifact)
+            handleIncomingArtifact(data as TeamArtifact)
             setRoom((previous) => previous && previous.session.id === id && !previous.artifacts.some(artifact => artifact.id === data.id)
               ? { ...previous, artifacts: [...previous.artifacts, data as TeamArtifact] } : previous)
             break
@@ -637,12 +806,15 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
         try {
           const saved = await api.getTeamSession(id, signal)
           if (!signal.aborted) {
-            const newArtifact = saved.artifacts.reduce<TeamArtifact | undefined>((latest, item) => isResearchArtifact(item) &&
-              artifactTurn(item) > lastSavedMessageId && (!latest || item.id > latest.id) ? item : latest, undefined)
-            if (newArtifact) followArtifact(newArtifact)
+            const newArtifact = isCloudMode
+              ? saved.artifacts.filter(item => isResearchArtifact(item) && !room?.artifacts.some(existing => existing.id === item.id)).slice(-1)[0]
+              : saved.artifacts.reduce<TeamArtifact | undefined>((latest, item) => isResearchArtifact(item) &&
+                artifactTurn(item) > lastSavedMessageId && (!latest || item.id > latest.id) ? item : latest, undefined)
+            if (newArtifact) handleIncomingArtifact(newArtifact)
             setRoom(saved)
             setSessions((items) => [saved.session, ...items.filter((session) => session.id !== saved.session.id)])
-            if (!completed && !saved.messages.some((item) => item.id > lastSavedMessageId && item.sender_role === 'user' && item.content === message)) {
+            if (!completed && !saved.messages.some((item) => item.sender_role === 'user' && item.content === message
+              && (isCloudMode ? !room?.messages.some(previous => previous.id === item.id) : item.id > lastSavedMessageId))) {
               setDraft(message)
               setChartContext(attachedContext)
             }
@@ -668,7 +840,13 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     }
   }
 
+  function showChat() {
+    if (wide && canvasLayout === 'full') setCanvasLayout('split')
+    setMobilePane('chat')
+  }
+
   function focusComposer() {
+    showChat()
     requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
   }
 
@@ -697,19 +875,25 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     setManualArtifactId(undefined)
   }
 
-  function resetFollow() {
-    if (!activeSession) return
-    const { id } = activeSession
-    setViews(previous => ({ ...previous, [id]: { ...previous[id], pin: undefined } }))
-    setManualArtifactId(undefined)
+  function revealEvidence(artifact: TeamArtifact) {
+    openCanvas('live')
+    setManualArtifactId(artifact.id)
+    setUnseenArtifact(undefined)
+    requestAnimationFrame(() => liveTab.current?.focus({ preventScroll: true }))
   }
 
-  function revealEvidence(artifact: TeamArtifact) {
-    lookupRevision.current++
-    showResearch(viewId)
-    setChartContext(undefined)
-    setManualArtifactId(artifact.id)
-    requestAnimationFrame(() => evidenceHeader.current?.focus({ preventScroll: true }))
+  function attachStockToChat(stock: QuickStock, prompt?: string) {
+    const fromLookup = canvasMode === 'lookup' && stock.symbol === lookupStock?.symbol
+    setAttachedStock({
+      ...stock,
+      focus_days: fromLookup && typeof lookupPeriod === 'number' ? lookupPeriod : undefined,
+      focus_range: fromLookup ? quickRange : undefined,
+    })
+    if (prompt) editPrompt(prompt)
+    else {
+      setChartContext(undefined)
+      focusComposer()
+    }
   }
 
   function editPrompt(value: string, context?: { artifactId: number; context: ChartContext }) {
@@ -729,10 +913,16 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
   }
 
   function renderEvidence(artifact: TeamArtifact) {
-    return <ResearchEvidence key={artifact.id} artifact={artifact} selection={views[viewId]?.selections?.[artifact.id]} options={views[viewId]?.options?.[artifact.id]}
-      onSelection={selection => setArtifactSelection(artifact.id, selection)} onOptions={options => setArtifactOptions(artifact.id, options)}
-      onAsk={(context, symbol) => askFromChart(artifact, context, symbol)} busy={!canCompose}
-      onRun={spec => { void send('按更新后的规则检验结果。', { artifact_id: artifact.id, run_spec: spec, chart_context: undefined }) }} />
+    const scope = artifactScope(artifact)
+    const symbol = stockInArtifact(artifact)?.symbol
+    const holding = scope === null || scope === today?.account?.id ? today?.holdings.find(row => row.symbol === symbol) : undefined
+    return <Fragment key={artifact.id}>
+      {artifact.payload.mcp_tool === 'draft_action' && <ResearchAction artifact={artifact} onConfirm={confirmAction} onNavigate={onNavigate} />}
+      <ResearchEvidence artifact={artifact} selection={views[viewId]?.selections?.[artifact.id]} options={views[viewId]?.options?.[artifact.id]}
+        onSelection={selection => setArtifactSelection(artifact.id, selection)} onOptions={options => setArtifactOptions(artifact.id, options)}
+        onAsk={(context, symbol) => askFromChart(artifact, context, symbol)} busy={!canCompose} holding={holding}
+        onRun={spec => { void send('按更新后的规则检验结果。', { artifact_id: artifact.id, run_spec: spec, chart_context: undefined }) }} />
+    </Fragment>
   }
 
   async function confirmAction(artifact: TeamArtifact, values: ResearchRow) {
@@ -742,8 +932,8 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     setRoom(previous => previous?.session.id === artifact.session_id ? {
       ...previous, artifacts: previous.artifacts.map(item => item.id === artifact.id ? { ...item, payload: { ...item.payload, receipt } } : item),
     } : previous)
-    if (receipt.rule_id) onMonitorChanged()
-    if (receipt.holding_id) void onAccountsChanged()
+    if (receipt.rule_id) void onExecutionChanged()
+    if (receipt.holding_id) await onAccountsChanged()
     return receipt
   }
 
@@ -790,75 +980,43 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
     })
   }
 
+  const artifactNotice = unseenArtifact && <div className="research-follow-notice">
+    <span role="status">对话生成了新视图：{artifactScope(unseenArtifact) === null || artifactScope(unseenArtifact) === selectedAccountId
+      ? humanizeStatusText(unseenArtifact.title) : '请选择对应账本'}</span>
+    <button type="button" className="research-secondary" onClick={() => revealEvidence(unseenArtifact)}>立即查看<ArrowUpRight size={14} /></button>
+    <button type="button" className="research-icon" aria-label="忽略提示" onClick={() => setUnseenArtifact(undefined)}><X size={15} /></button>
+  </div>
+
   return (
-    <section aria-label="MakeMoney 投资工作台"
-      className={`research-shell ${leftOpen ? 'has-navigation' : ''}`}
+    <section aria-label="投研对话" className="research-shell"
       style={{ '--analysis-share': `${analysisWidth}%` } as CSSProperties}>
       {active && selectedArtifact && <TeamArtifactDialog {...selectedArtifact} watchlistSymbols={watchlistSymbols}
         onOpenStock={onOpenStock} onNavigate={onNavigate} onChanged={onChanged} onClose={() => setSelectedArtifact(null)} />}
-      {active && deleteTarget && (
+      {deleteTarget && createPortal(
         <WorkbenchDialog title="删除投研会话" busy={sessionBusy} error={error} onClose={() => { setDeleteTarget(null); setError('') }}>
           <p className="break-words text-sm text-zinc-700">删除「{deleteTarget.title}」及其对话记录？</p>
           <div className="mt-4 flex flex-wrap justify-end gap-2">
             <button type="button" className={secondaryButton} disabled={sessionBusy} onClick={() => { setDeleteTarget(null); setError('') }}>取消</button>
             <button type="button" className={`${secondaryButton} border-red-200 text-red-700 hover:bg-red-50`} disabled={sessionBusy} onClick={() => void removeSession(deleteTarget)}>删除会话</button>
           </div>
-        </WorkbenchDialog>
+        </WorkbenchDialog>, document.body
       )}
 
-      {leftOpen && <>
-        <button type="button" className="research-nav-backdrop" aria-label="关闭会话侧栏" onClick={() => setLeftOpen(false)} />
-        <aside id="team-sessions" aria-label="会话与工作台导航" className="research-navigation">
-          <div className="research-brand">
-            <span className="research-brand-mark"><TrendingUp size={19} strokeWidth={2.1} aria-hidden="true" /></span>
-            <span><strong>MakeMoney</strong><small>投资工作台</small></span>
-            <button className="research-icon research-mobile-close" type="button" onClick={() => setLeftOpen(false)} aria-label="关闭会话侧栏"><X size={19} /></button>
-          </div>
-          <button className="research-new" type="button" onClick={() => void newSession()} disabled={!canSend}><Plus size={17} />新建对话</button>
-          <nav aria-label="工作台导航" className="research-nav-items">
-            {NAV_ITEMS.map(({ id, icon: Icon, label }) => <button key={id} type="button" aria-current={id === 'assistant' ? 'page' : undefined} onClick={() => {
-              if (id === 'assistant') focusComposer()
-              else onNavigate({ tab: id })
-              if (!wide) setLeftOpen(false)
-            }}><Icon size={18} strokeWidth={1.7} /><span>{label}</span>{id === 'monitor' && unreadAlerts > 0 && <small>{unreadAlerts}</small>}</button>)}
-          </nav>
-          <div className="research-history">
-            <h2>最近对话</h2>
-            <ul>
-              {sessions.map(session => <li key={session.id} data-current={session.id === activeSession?.id || undefined}>
-                <button type="button" title={session.title} aria-current={session.id === activeSession?.id || undefined} disabled={!canSend} onClick={() => void selectSession(session.id)}><MessageSquare size={15} strokeWidth={1.6} /><span>{session.title}</span></button>
-                <button type="button" aria-label={`删除会话 ${session.title}`} className="research-delete" disabled={!canSend} onClick={() => { setError(''); setDeleteTarget(session) }}><Trash2 size={14} /></button>
-              </li>)}
-              {!sessions.length && <li className="research-history-empty">{sessionBusy ? '正在载入…' : '还没有历史对话'}</li>}
-            </ul>
-          </div>
-          <details className="research-roster">
-            <summary><Users size={16} strokeWidth={1.6} />投研团队<ChevronDown size={14} className="research-chevron" /></summary>
-            {roster ? <ul>{Object.entries(roster.roster).map(([role, member]) => {
-              const alias = role !== 'manager' ? member.aliases[0] : undefined
-              const { icon: Icon } = agentMeta(role)
-              return <li key={role}><button type="button" disabled={!alias || !canCompose} onClick={() => {
-                if (alias) insertMention(alias)
-                if (!wide) setLeftOpen(false)
-              }}><Icon size={15} />{member.name}</button></li>
-            })}</ul> : <p>{rosterError || '正在载入成员…'}</p>}
-          </details>
-          <div className="research-nav-footer"><span className="research-local-dot" />会话保存在本机</div>
-        </aside>
-      </>}
-
-      <header className="research-topbar">
-        <button type="button" className="research-icon" aria-label={leftOpen ? '收起工作台导航' : '打开工作台导航'} aria-expanded={leftOpen}
-          aria-controls={leftOpen ? 'team-sessions' : undefined} onClick={() => setLeftOpen(!leftOpen)}><PanelLeft size={19} strokeWidth={1.6} /></button>
-        <span className="research-top-title"><strong>投资助手</strong>{activeSession?.title && !!room?.messages.length && <small title={activeSession.title}>{activeSession.title}</small>}</span>
-        <div className="research-top-lookup"><StockQuickLookup onSelect={showStock} /></div>
-        <span className="research-top-status">{statusControl}</span>
-        <button type="button" className="research-icon research-quick-new" aria-label="新建对话" disabled={!canSend} onClick={() => void newSession()}><Plus size={19} /></button>
-      </header>
-
-      <div className="research-workarea">
-        <main aria-label="投资助手对话" className="research-chat">
-          <div className="research-chat-heading"><MessageSquare size={17} />投研对话</div>
+      <div className="research-workarea" data-canvas-layout={canvasLayout}>
+        {!wide && <nav aria-label="投研工作区" className="research-mobile-tabs">
+          <button type="button" aria-pressed={mobilePane === 'chat'} onClick={() => setMobilePane('chat')}>对话</button>
+          <button ref={liveTab} type="button" aria-pressed={liveCanvasOpen}
+            onClick={() => unseenArtifact ? revealEvidence(unseenArtifact) : openCanvas('live')}>
+            画布
+            {unseenArtifact && <span className="research-live-dot" aria-label="有新视图" />}
+          </button>
+          <button type="button" aria-pressed={marketOpen} onClick={() => openMonitorTab('market')}>大盘</button>
+          <button type="button" aria-pressed={portfolioOpen} onClick={() => openMonitorTab('holdings')}>
+            持仓{eventBadge}
+          </button>
+        </nav>}
+        <section aria-label="投资助手对话" className="research-chat" hidden={wide ? canvasLayout === 'full' : mobilePane !== 'chat'}>
+          {!analysisVisible && artifactNotice}
           <div ref={messagesRef} onScroll={(event) => {
             const pane = event.currentTarget
             if (pane.clientHeight > 0) followMessages.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80
@@ -883,10 +1041,9 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
             ) : (
               <div className="research-hello">
                 <span className="research-hello-icon"><Sparkles size={27} strokeWidth={1.65} /></span>
-                <h1>{visibleStock ? `聊聊${visibleStock.name || visibleStock.symbol}` : '今天想研究什么？'}</h1>
-                <p>{visibleStock ? '这只股票已带入对话，可以直接追问它的走势。' : '直接提问，或输入股票代码、简称查看行情。'}</p>
+                <h1>{attachedStock ? `聊聊${attachedStock.name || attachedStock.symbol}` : '今天想研究什么？'}</h1>
                 <div className="research-starters" aria-label="可编辑的提问示例">
-                  {(visibleStock ? [
+                  {(attachedStock ? [
                     { icon: LineChart, label: '分析走势', prompt: '这只股票最近走势如何？' },
                     { icon: FlaskConical, label: '检验策略', prompt: '检验这只股票收盘突破此前 20 日最高价后的表现。' },
                   ] : starters).map(({ icon: Icon, label, prompt }) => <button key={prompt} type="button" disabled={!canCompose} onClick={() => editPrompt(prompt)}>
@@ -899,16 +1056,26 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
           </div>
 
           <div className="research-composer-area">
-            {streaming && <div role="status" className="research-activity"><span className="research-local-dot" /><span>{activity}</span></div>}
+          {streaming && <div role="status" className="research-activity"><span className="research-local-dot" /><span>{humanizeStatusText(activity)}</span></div>}
             {(error || recoverySessionId !== null) && !deleteTarget && <div className="research-chat-error">
               {error && <p role="alert">{error}</p>}
               {recoverySessionId !== null && <button type="button" className={secondaryButton} disabled={sessionBusy} onClick={() => void selectSession(recoverySessionId)}>重新读取会话</button>}
             </div>}
+            {isCloudMode && !cloudConfigured && <div className="research-offline-banner">
+              <CircleAlert size={15} aria-hidden="true" />
+              <span>尚未配置你的大模型 API Key（仅保存在当前浏览器本地），配置后即可开启多智能体投研对话</span>
+              <button type="button" onClick={() => onNavigate({ tab: 'settings' })}>去配置模型<ArrowUpRight size={14} aria-hidden="true" /></button>
+            </div>}
+            {!isCloudMode && agentTeamsStatus !== undefined && !agentTeamsStatus.connected && <div className="research-offline-banner">
+              <CircleAlert size={15} aria-hidden="true" />
+              <span>AgentTeams 投研服务暂未连接，请前往系统设置检查服务状态</span>
+              <button type="button" onClick={() => onNavigate({ tab: 'settings' })}>系统设置<ArrowUpRight size={14} /></button>
+            </div>}
             <form onSubmit={event => { event.preventDefault(); void send(draft) }} className="research-composer">
               <label htmlFor="team-composer" className="sr-only">问投资助手</label>
-              {visibleStock && <div className="research-attachment"><CandlestickChart size={14} />
-                <span>正在研究 {[visibleStock.name, visibleStock.symbol].filter(Boolean).join(' · ')}</span>
-                <button type="button" className="research-icon" aria-label="结束股票快查" onClick={() => { lookupRevision.current++; showResearch(viewId) }}><X size={13} /></button>
+              {attachedStock && <div className="research-attachment"><CandlestickChart size={14} />
+                <span>正在追问 {[attachedStock.name, attachedStock.symbol].filter(Boolean).join(' · ')}</span>
+                <button type="button" className="research-icon" aria-label="移除股票引用" onClick={() => setAttachedStock(undefined)}><X size={13} /></button>
               </div>}
               {chartContext && <div className="research-attachment"><ChartNoAxesCombined size={14} />
                 <span>已引用图表{chartContext.context.date || chartContext.context.start_date ? ` · ${[chartContext.context.date, chartContext.context.start_date, chartContext.context.end_date].filter(Boolean).join(' 至 ')}` : ''}</span>
@@ -923,7 +1090,7 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                 <textarea id="team-composer" ref={composer} rows={3} readOnly={!canCompose} aria-disabled={!canCompose} value={draft}
                   aria-autocomplete="list" aria-controls={selectedMention ? 'team-mentions' : undefined}
                   aria-activedescendant={selectedMention ? `team-mention-${selectedMention.role}` : undefined}
-                  placeholder={visibleStock ? `问问${visibleStock.name || visibleStock.symbol}…` : '问投资助手…'} onChange={event => {
+                  placeholder={attachedStock ? `问问${attachedStock.name || attachedStock.symbol}…` : '问投资助手…'} onChange={event => {
                     setDraft(event.target.value)
                     setMentionCaret(event.target.selectionStart)
                     setMentionIndex(0)
@@ -933,13 +1100,15 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
                   : <button type="submit" className="research-send" aria-label="发送" disabled={!draft.trim() || !canCompose}><ArrowUp size={21} strokeWidth={2} /></button>}
               </div>
               <div className="research-composer-tools">
-                {accounts.length > 0 && <label className="research-account"><Briefcase size={15} />
-                  <select aria-label="选择用于本会话的账本" value={selectedAccountId ?? ''} onChange={event => {
-                    setSelectedAccountId(Number(event.target.value) || undefined)
-                    if (chartContext && room?.artifacts.some(artifact => artifact.id === chartContext.artifactId && artifactScope(artifact) !== null)) setChartContext(undefined)
-                  }}>
-                    <option value="">选择账本</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
-                  </select>
+                {accounts.length > 0 && <label className="research-account" title={isCloudMode ? '关联后，本轮对话可使用此账本的持仓与日志。' : undefined}><Briefcase size={15} />
+                  <span className="research-account-wrap">
+                    <select aria-label="选择用于本会话的账本" value={selectedAccountId ?? ''} onChange={event => {
+                      setSelectedAccountId(Number(event.target.value) || undefined)
+                      if (chartContext && room?.artifacts.some(artifact => artifact.id === chartContext.artifactId && artifactScope(artifact) !== null)) setChartContext(undefined)
+                    }}>
+                      <option value="">关联账本</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+                    </select>
+                  </span>
                 </label>}
                 <button type="button" disabled={!canCompose} className="research-mention-trigger" onClick={() => {
                   const next = draft && !/\s$/.test(draft) ? `${draft} @` : `${draft}@`
@@ -951,69 +1120,167 @@ export function AgentTeamPage({ active, watchlistSymbols, onOpenStock, onNavigat
               </div>
             </form>
           </div>
-        </main>
+        </section>
 
-        {wide && <div role="separator" className="research-splitter" tabIndex={0} aria-label="调整分析区宽度" aria-orientation="vertical"
-          aria-valuemin={34} aria-valuemax={65} aria-valuenow={analysisWidth} onKeyDown={event => {
+        {wide && canvasLayout === 'split' && <div role="separator" className="research-splitter" tabIndex={0} aria-label="调整分析区宽度" aria-orientation="vertical"
+          aria-valuemin={34} aria-valuemax={66} aria-valuenow={analysisWidth} onKeyDown={event => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
             event.preventDefault()
-            setAnalysisWidth(width => event.key === 'Home' ? 34 : event.key === 'End' ? 65 : Math.max(34, Math.min(65, width + (event.key === 'ArrowLeft' ? 3 : -3))))
+            setAnalysisWidth(width => event.key === 'Home' ? 34 : event.key === 'End' ? 66 : Math.max(34, Math.min(66, width + (event.key === 'ArrowLeft' ? 3 : -3))))
           }} onPointerDown={event => {
             splitterOrigin.current = { start: event.clientX, width: analysisWidth, total: event.currentTarget.parentElement?.clientWidth ?? 1 }
             event.currentTarget.setPointerCapture(event.pointerId)
           }} onPointerMove={event => {
             const origin = splitterOrigin.current
-            if (origin) setAnalysisWidth(Math.round(Math.max(34, Math.min(65, origin.width + (origin.start - event.clientX) / origin.total * 100))))
+            if (origin) setAnalysisWidth(Math.round(Math.max(34, Math.min(66, origin.width + (origin.start - event.clientX) / origin.total * 100))))
           }} onPointerUp={() => { splitterOrigin.current = undefined }} onLostPointerCapture={() => { splitterOrigin.current = undefined }} />}
 
-        <aside aria-label="分析看板" className="research-analysis">
+        <aside aria-label="投研画布" className="research-analysis" hidden={!analysisVisible}>
           <header className="research-analysis-top">
-            <div><span className="research-analysis-mark"><ChartNoAxesCombined size={19} strokeWidth={1.7} /></span><h2 ref={evidenceHeader} tabIndex={-1}>分析看板</h2></div>
-            <span className="research-follow-label"><span className="research-local-dot" />{visibleStock ? '个股快查' : pinnedId ? '已固定' : manualArtifactId && current?.id !== latest?.id ? '历史图表' : '跟随对话'}</span>
-            {visibleStock && current && <button type="button" className="research-board-link" onClick={() => revealEvidence(current)}>本轮分析<ArrowUpRight size={14} /></button>}
-            {!visibleStock && relatedStock && <button type="button" className="research-board-link" onClick={() => showStock(relatedStock)}>{relatedStock.name || relatedStock.symbol}资料<ArrowUpRight size={14} /></button>}
-            {!visibleStock && current && canOpenCurrent && <button type="button" title={pinnedId === current.id ? '取消固定' : '固定此图'} aria-label={pinnedId === current.id ? '取消固定' : '固定此图'} aria-pressed={pinnedId === current.id} className="research-icon" onClick={togglePin}>
-              {pinnedId === current.id ? <PinOff size={17} /> : <Pin size={17} />}
-            </button>}
+            {canvasMode === 'live' ?
+              <h2 className="research-analysis-title"><ChartNoAxesCombined size={16} aria-hidden="true" />实时画布</h2> :
+              <h2 className="research-analysis-title">
+                {lookupStock ? <CandlestickChart size={16} aria-hidden="true" /> : monitorTab === 'market' ? <TrendingUp size={16} aria-hidden="true" />
+                  : monitorTab === 'holdings' ? <Briefcase size={16} aria-hidden="true" /> : <Bell size={16} aria-hidden="true" />}
+                {lookupStock ? '个股快查' : monitorTitles[monitorTab]}
+                {!lookupStock && monitorTab === 'alerts' && eventBadge}
+              </h2>}
+            <div className="research-canvas-controls">
+              {wide && (canvasLayout === 'full' ?
+                <button type="button" className="research-secondary research-restore-split" onClick={() => setCanvasLayout('split')}><Minimize2 size={15} />返回分屏</button> :
+                <button type="button" className="research-icon" title="全宽查看" aria-label="全宽查看" onClick={() => setCanvasLayout('full')}><Maximize2 size={16} /></button>)}
+              <button type="button" className={wide && canvasLayout === 'full' ? 'research-secondary' : 'research-icon'} title="收起画布" aria-label="收起画布"
+                onClick={() => wide ? setCanvasLayout('closed') : setMobilePane('chat')}><X size={16} />{wide && canvasLayout === 'full' && '收起画布'}</button>
+            </div>
           </header>
+          {analysisVisible && artifactNotice}
+          {canvasMode === 'lookup' &&
+            <div className="research-lookup-bar">
+              <StockQuickLookup onSelect={openLookupStock} />
+              <div className="monitor-subtabs" role="tablist" aria-label="查股与盯盘">
+                {monitorTabs.map((id, index) => (
+                  <button key={id} id={'monitor-tab-' + id} type="button" role="tab" aria-selected={!lookupStock && monitorTab === id}
+                    aria-controls="monitor-tab-pane" tabIndex={monitorTab === id ? 0 : -1} onClick={() => openMonitorTab(id)}
+                    onKeyDown={event => {
+                      const last = monitorTabs.length - 1
+                      const next = event.key === 'ArrowRight' ? (index + 1) % monitorTabs.length
+                        : event.key === 'ArrowLeft' ? (index + last) % monitorTabs.length
+                          : event.key === 'Home' ? 0 : event.key === 'End' ? last : undefined
+                      if (next == null) return
+                      event.preventDefault()
+                      const tab = monitorTabs[next]
+                      openMonitorTab(tab)
+                      document.getElementById('monitor-tab-' + tab)?.focus()
+                    }}>
+                    {monitorTitles[id]}{id === 'alerts' && eventBadge}
+                  </button>
+                ))}
+              </div>
+            </div>}
           <div ref={analysisScroll} className="research-analysis-scroll">
-            {!visibleStock && (pinnedId || manualArtifactId) && current?.id !== latest?.id && <div className="research-follow-notice"><span>有更新的看板</span><button type="button" className="research-secondary" onClick={resetFollow}>恢复自动跟随<ArrowUpRight size={14} /></button></div>}
-            {visibleStock && lookup ? <div className="research-quick-stock">
-              <StockQuickProfile key={visibleStock.symbol} stock={visibleStock} />
-              <QuickPriceChart key={`${visibleStock.symbol}-${lookup.days}`} symbol={visibleStock.symbol} days={lookup.days} line={Boolean(lookup.line)}
-                onLine={line => setViews(previous => ({ ...previous, [viewId]: { ...previous[viewId], lookup: { ...lookup, line } } }))}
-                onDays={days => {
-                  if (days === lookup.days) return
-                  setQuickRange(undefined)
-                  setViews(previous => ({ ...previous, [viewId]: { ...previous[viewId], lookup: { ...lookup, days } } }))
-                }} onRange={setQuickRange} onAsk={editPrompt} busy={!canCompose} />
-              {current && stockNote?.symbol === visibleStock.symbol && renderEvidence(current)}
-              {renderStockTools && <section className="quick-stock-tools">
-                <button type="button" className="research-board-tools" aria-expanded={stockToolsOpen} onClick={() => setStockToolsOpen(!stockToolsOpen)}><Wrench size={16} />深度研究与工具<ChevronDown size={15} /></button>
-                {stockToolsOpen && renderStockTools(visibleStock.symbol, selectedAccountId, visibleStock.name)}
-              </section>}
-            </div> : current && canOpenCurrent ? <>
-              {preservedChart && renderEvidence(preservedChart)}
-              {renderEvidence(current)}
-            </> : current ?
-                <section className="research-scope"><ShieldCheck size={25} /><h2>请选择对应账本</h2><p>这份资料需要使用生成它的账本。</p>
-                  <button type="button" className="research-primary" onClick={() => focusComposer()}>回到对话</button>
-                </section> : <EmptyResearchEvidence onPrompt={editPrompt} loading={streaming} onStock={showStock}
-                  stocks={watchlistStocks?.length ? watchlistStocks.slice(0, 5) : quickPicks} hasWatchlist={Boolean(watchlistStocks?.length)} />}
-            {Boolean(tasks.length || thought || legacyArtifacts.length) && <details className="research-legacy"><summary><ClipboardList size={16} />任务与历史产物</summary>
-              {thought && <p>{thought}</p>}
-              {tasks.map(task => {
-                const { icon: Icon, color, label } = taskStates[task.status]
-                return <div className="research-legacy-task" key={task.id}><Icon size={15} className={color} /><span><strong>{roster?.roster[task.agent]?.name || agentMeta(task.agent).name} · {label}</strong><small>{task.summary || task.instruction}</small></span></div>
-              })}
-              {legacyArtifacts.map(artifact => {
-                const type = artifactTypes[artifact.artifact_type]
-                const Icon = type?.icon || FolderOpen
-                return <button type="button" className="research-legacy-artifact" key={artifact.id} disabled={!type} onClick={() => openArtifact(artifact)}><Icon size={16} />{artifact.title}<ArrowUpRight size={14} /></button>
-              })}
-            </details>}
+            {canvasMode === 'live' ? <>
+              {current && <div className="research-live-toolbar">
+                {orderedResearch.length > 1 && <div className="research-artifact-pager">
+                  <button type="button" className="research-icon" aria-label="上一张视图" disabled={currentIndex <= 0}
+                    onClick={() => setManualArtifactId(orderedResearch[currentIndex - 1].id)}><ChevronLeft size={16} /></button>
+                  <span className="research-artifact-counter font-num">{currentIndex + 1} / {orderedResearch.length}</span>
+                  <button type="button" className="research-icon" aria-label="下一张视图" disabled={currentIndex < 0 || currentIndex >= orderedResearch.length - 1}
+                    onClick={() => setManualArtifactId(orderedResearch[currentIndex + 1].id)}><ChevronRight size={16} /></button>
+                </div>}
+                <div className="research-live-actions">
+                  {relatedStock && <button type="button" className="research-board-link" onClick={() => openLookupStock(relatedStock)}>查看 {relatedStock.name || relatedStock.symbol} 行情<ArrowUpRight size={14} /></button>}
+                  {canOpenCurrent && <button type="button" className="research-secondary research-pin-btn" aria-pressed={pinnedId === current.id} onClick={togglePin}>
+                    {pinnedId === current.id ? <><PinOff size={14} />已固定</> : <><Pin size={14} />固定视图</>}
+                  </button>}
+                </div>
+              </div>}
+              {current && canOpenCurrent ? <>
+                {preservedChart && renderEvidence(preservedChart)}
+                {renderEvidence(current)}
+              </> : current ?
+                  <section className="research-scope"><ShieldCheck size={25} /><h2>请选择对应账本</h2><p>这份资料需要使用生成它的账本。</p>
+                    <button type="button" className="research-primary" onClick={() => focusComposer()}>回到对话</button>
+                  </section> : <section className="research-live-empty">
+                    <ChartNoAxesCombined size={26} aria-hidden="true" />
+                    <h2>等待对话生成图表与表格</h2>
+                    <p>在左侧提问 K 线、分时、股票对比、均价统计表或策略回测时，可视化结果会自动呈现在这里。</p>
+                    <button type="button" className="research-board-link" onClick={() => openMonitorTab('market')}>查看 A 股大盘<ArrowUpRight size={14} /></button>
+                  </section>}
+              {sessionMcpArtifacts.length > 0 && <details className="research-legacy"><summary><FolderOpen size={16} />会话研究资料</summary>
+                {[...sessionMcpArtifacts].reverse().map(artifact => <button type="button" className="research-legacy-artifact" key={artifact.id}
+                  onClick={() => revealEvidence(artifact)}>{artifact.title}<ArrowUpRight size={14} /></button>)}
+              </details>}
+              {Boolean(tasks.length || thought || legacyArtifacts.length) && <details className="research-legacy"><summary><ClipboardList size={16} />任务与历史产物</summary>
+                {thought && <p>{humanizeStatusText(thought)}</p>}
+                {tasks.map(task => {
+                  const { icon: Icon, color, label } = taskStates[task.status]
+                  return <div className="research-legacy-task" key={task.id}><Icon size={15} className={color} /><span><strong>{humanizeStatusText(roster?.roster[task.agent]?.name || agentMeta(task.agent).name)} · {label}</strong><small>{humanizeStatusText(task.summary || task.instruction)}</small></span></div>
+                })}
+                {legacyArtifacts.map(artifact => {
+                  const type = artifactTypes[artifact.artifact_type]
+                  const Icon = type?.icon || FolderOpen
+                  return <button type="button" className="research-legacy-artifact" key={artifact.id} disabled={!type} onClick={() => openArtifact(artifact)}><Icon size={16} />{artifact.title}<ArrowUpRight size={14} /></button>
+                })}
+              </details>}
+            </> : <>
+              {lookupStock ? <div className="research-quick-stock">
+                <div className="research-lookup-stock-bar">
+                  <button type="button" className="research-board-link" onClick={() => openMonitorTab(monitorTab)}><ChevronLeft size={15} />返回</button>
+                  <button type="button" className="research-primary" disabled={!canCompose} onClick={() => attachStockToChat(lookupStock)}>带入对话追问<ArrowUpRight size={14} /></button>
+                </div>
+                <StockQuickProfile key={lookupStock.symbol} stock={lookupStock} liveQuote={chartQuote} />
+                <QuickPriceChart key={`chart-${lookupStock.symbol}`} symbol={lookupStock.symbol} period={lookupPeriod} line={Boolean(lookupState?.line)} holding={lookupHolding}
+                  height={wide && canvasLayout === 'full' ? 340 : 240} enabled={active && analysisVisible} batched={liveSymbols.has(lookupStock.symbol)} liveTick={liveQuotes[lookupStock.symbol]} onLiveQuote={setChartQuote}
+                  onLine={line => setLookupState(previous => previous && { ...previous, line })}
+                  onPeriod={period => {
+                    setQuickRange(undefined)
+                    setLookupState(previous => previous && { ...previous, period })
+                  }} onRange={setQuickRange} onAsk={prompt => attachStockToChat(lookupStock, prompt)} busy={!canCompose} />
+                {lookupHolding && <TodayHoldingRisk holding={lookupHolding} />}
+                {renderStockTools && <section className="quick-stock-tools">
+                  <button type="button" className="research-board-tools" aria-expanded={stockToolsOpen} onClick={() => setStockToolsOpen(!stockToolsOpen)}><Wrench size={16} />深度研究与工具<ChevronDown size={15} /></button>
+                  {stockToolsOpen && renderStockTools(lookupStock.symbol, accountId, lookupStock.name)}
+                </section>}
+              </div> : <div className="monitor-tab-pane" id="monitor-tab-pane" role="tabpanel" aria-labelledby={'monitor-tab-' + monitorTab}>
+                {monitorTab === 'market' ? <MarketOverviewCard enabled={active && marketOpen} busy={!canCompose} onAskMarket={prompt => {
+                  setAttachedStock(undefined)
+                  editPrompt(prompt)
+                }} /> : <Suspense fallback={<p role="status" className="text-sm text-zinc-600">正在读取持仓与提醒…</p>}>
+                  <MyStocksPanel key={accountId ?? 'default'} view={monitorTab} isFullWidth={wide && canvasLayout === 'full'}
+                    enabled={active && analysisVisible} accounts={accounts} accountId={accountId} accountsError={accountsError}
+                    today={today} liveToday={liveToday} todayError={todayError} todayEvents={todayEvents} execution={execution}
+                    watchlist={watchlist} liveQuotes={liveQuotes} liveSymbols={liveSymbols} focusRequest={portfolioFocus}
+                    monitorStatus={monitorStatus} monitorEnabled={monitorEnabled} canCompose={canCompose}
+                    onAccountChange={onAccountChange} onOpenAddAccount={onOpenAddAccount} onNavigate={onNavigate}
+                    onRefreshAccounts={onRefreshAccounts} onTodayChanged={onTodayChanged} onExecutionChanged={onExecutionChanged}
+                    onWatchlistChanged={onChanged} onAskStock={attachStockToChat} onSwitchView={openMonitorTab} />
+                </Suspense>}
+              </div>}
+            </>}
           </div>
         </aside>
+        {wide && <aside aria-label="右侧工具栏" className="research-right-rail">
+          <div role="group" aria-label="画布与盯盘入口">
+            <button ref={liveTab} type="button" className="research-rail-btn" title="画布"
+              aria-pressed={liveCanvasOpen} onClick={() => {
+                if (liveCanvasOpen) setCanvasLayout('closed')
+                else if (unseenArtifact) revealEvidence(unseenArtifact)
+                else openCanvas('live')
+              }}>
+              <ChartNoAxesCombined size={18} strokeWidth={1.7} aria-hidden="true" /><span>画布</span>
+              {unseenArtifact && <span className="research-rail-dot" aria-label="有新视图" />}
+            </button>
+            <button type="button" className="research-rail-btn" title="大盘" aria-pressed={marketOpen}
+              onClick={() => marketOpen ? setCanvasLayout('closed') : openMonitorTab('market')}>
+              <TrendingUp size={18} strokeWidth={1.7} aria-hidden="true" /><span>大盘</span>
+            </button>
+            <button type="button" className="research-rail-btn" title="持仓" aria-pressed={portfolioOpen}
+              onClick={() => portfolioOpen ? setCanvasLayout('closed') : openMonitorTab('holdings')}>
+              <Briefcase size={18} strokeWidth={1.7} aria-hidden="true" /><span>持仓</span>
+              {eventCount > 0 && <span className="research-rail-badge font-num" aria-label={eventCount + ' 条待处理事项'}>{eventCount}</span>}
+            </button>
+          </div>
+        </aside>}
       </div>
     </section>
   )

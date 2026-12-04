@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { api, ApiError, type GuardianHolding, type HoldingImportPreview, type HoldingImportResolution } from '../api/client'
+import { api, ApiError, isCloudMode, type GuardianHolding, type HoldingImportPreview, type HoldingImportResolution } from '../api/client'
 import { WorkbenchDialog } from './WorkbenchDialog'
 import { fieldClass, primaryButton, secondaryButton, tabClass } from './workbenchStyles'
 
@@ -8,6 +8,7 @@ const modes = [
   { id: 'text', label: '文本粘贴导入' },
   { id: 'ocr', label: '截图 OCR' },
 ] as const
+const availableModes = isCloudMode ? [{ id: 'file', label: 'CSV 文件导入' }, modes[1]] as const : modes
 const holdingFields = [
   ['quantity', '股数'], ['sellable', '可卖'], ['avg_cost', '成本'],
   ['stop_loss_price', '止损'], ['take_profit_price', '止盈'],
@@ -57,7 +58,7 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
     } catch (failure) {
       const detail = failure instanceof ApiError ? failure.detail : null
       setError(detail && typeof detail === 'object' && 'status' in detail && detail.status === 'UNAVAILABLE'
-        ? 'UNAVAILABLE · 当前环境未安装可用的 OCR。请切换到 CSV / Excel、文本粘贴，或返回首页手工录入。'
+        ? '当前环境未安装可用的 OCR。请切换到 CSV / Excel、文本粘贴，或返回首页手工录入。'
         : failure instanceof Error ? failure.message : '生成导入预览失败。')
     } finally {
       setBusy(false)
@@ -74,7 +75,7 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 409) {
         setConflict(true)
-        setError('CONFLICT · 账户版本已更新。刷新账户后重新生成预览，再确认本次导入。')
+        setError('账户版本已更新。刷新账户后重新生成预览，再确认本次导入。')
       } else {
         setError(failure instanceof Error ? failure.message : '确认导入失败。')
       }
@@ -100,12 +101,11 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
   const appliedCount = preview?.rows.filter(row => canApply(row.action) && resolutions[row.id] !== 'SKIP').length ?? 0
 
   return (
-    <WorkbenchDialog title={preview ? '核对导入差异' : '导入持仓与交割单'} wide busy={busy} error={error} onClose={onClose}>
+    <WorkbenchDialog title={preview ? '核对导入差异' : isCloudMode ? '导入持仓' : '导入持仓与交割单'} wide busy={busy} error={error} onClose={onClose}>
       {preview ? (
         <div className="space-y-4">
           <p className="text-sm text-zinc-600">
-            {preview.kind === 'TRADE' ? '成交明细' : '持仓快照'} · {preview.coverage === 'FULL' ? '完整快照' : '部分覆盖'}
-            <span className="font-num"> · base_revision {preview.base_revision}</span>
+            {preview.kind === 'TRADE' ? '成交明细' : '持仓清单'} · {preview.coverage === 'FULL' ? '覆盖全部记录' : '覆盖部分记录'}
           </p>
           <p className="text-sm text-zinc-600">文件中未出现的持仓会保留。请逐行确认要应用的变更。</p>
           {preview.warnings.length > 0 && <ul className="space-y-1 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
@@ -118,7 +118,9 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
               </thead>
               <tbody className="divide-y divide-zinc-200">
                 {preview.rows.map(row => {
-                  const action = canApply(row.action) ? conflict ? 'CONFLICT' : row.action : 'SKIP'
+                  const actionLabel = canApply(row.action)
+                    ? conflict ? '版本冲突' : row.action === 'ADD' ? '新增' : '更新'
+                    : '跳过'
                   const skipReason = canApply(row.action) ? '' : { UNCHANGED: '无变化', DUPLICATE_SKIP: '重复', KEEP_MISSING: '保留原持仓', INVALID_SKIP: '未通过校验' }[row.action]
                   const fields = row.normalized
                   const existing = row.action === 'UPDATE' && revision === preview.base_revision
@@ -137,7 +139,7 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
                       </div>
                       {row.warnings.map(warning => <p key={warning} className="mt-1 break-words text-zinc-600">{warning}</p>)}
                     </td>
-                    <td className="p-2 font-medium">{action}{skipReason && <span className="block text-zinc-600">{skipReason}</span>}</td>
+                    <td className="p-2 font-medium">{actionLabel}{skipReason && <span className="block text-zinc-600">{skipReason}</span>}</td>
                     <td className="p-2">
                       <select aria-label={`第 ${row.row_number} 行处理方式`} className="max-w-full rounded-md border border-zinc-200 bg-white p-1"
                         value={resolutions[row.id] ?? (canApply(row.action) ? 'APPLY' : 'SKIP')}
@@ -164,17 +166,17 @@ export function HoldingImportDialog({ accountId, revision, holdings, onClose, on
       ) : (
         <form className="space-y-4" onSubmit={makePreview}>
           <div className="flex flex-wrap border-b border-zinc-200" aria-label="导入来源">
-            {modes.map(item => <button key={item.id} type="button" aria-pressed={mode === item.id} className={tabClass(mode === item.id)} disabled={busy} onClick={() => { setMode(item.id); setError('') }}>{item.label}</button>)}
+            {availableModes.map(item => <button key={item.id} type="button" aria-pressed={mode === item.id} className={tabClass(mode === item.id)} disabled={busy} onClick={() => { setMode(item.id); setError('') }}>{item.label}</button>)}
           </div>
           {mode === 'text' ? (
-            <label className="block text-sm font-medium">粘贴含表头的持仓或交割单
+            <label className="block text-sm font-medium">{isCloudMode ? '每行填写股票代码、股数、成本价（选填）' : '粘贴含表头的持仓或交割单'}
               <textarea required rows={6} className={`font-num ${fieldClass}`} value={content} onChange={event => setContent(event.target.value)} />
             </label>
           ) : (
             <label className="block text-sm font-medium">
-              {mode === 'ocr' ? '上传券商持仓截图' : '选择持仓快照或交割单'}
+              {mode === 'ocr' ? '上传券商持仓截图' : isCloudMode ? '选择持仓 CSV' : '选择持仓快照或交割单'}
               <input key={mode} type="file" className={fieldClass}
-                accept={mode === 'ocr' ? 'image/png,image/jpeg,image/webp' : '.csv,.xlsx'}
+                accept={mode === 'ocr' ? 'image/png,image/jpeg,image/webp' : isCloudMode ? '.csv' : '.csv,.xlsx'}
                 onChange={event => (mode === 'ocr' ? setImage : setFile)(event.target.files?.[0])} />
               {(mode === 'ocr' ? image : file) && <span className="mt-1 block break-all text-xs text-zinc-600">{(mode === 'ocr' ? image : file)?.name}</span>}
             </label>

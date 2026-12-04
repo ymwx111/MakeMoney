@@ -1,3 +1,11 @@
+import { beginCloudChat, buildCloudLlmPayload, cloudApi, isCloudMode, overlayStockOverview, saveCloudChatEvent, type CloudLlmTarget } from './cloudStore'
+
+export { isCloudMode }
+export type {
+  GuardianHoldingRecord, HoldingImportInput, HoldingImportConfirmation, MonitorRulePatch,
+  JournalScope, JournalReviewInput, WatchlistItem,
+}
+
 export interface MarketIndex {
   symbol: string
   name: string
@@ -190,6 +198,85 @@ export interface TeamRosterResponse {
   llm_configured: boolean
 }
 
+export interface AgentTeamsAgent {
+  name: string
+  ready: boolean
+  phase: string | null
+  model: string | null
+  model_provider: string | null
+  runtime: string | null
+  matrix_user_id: string | null
+  identity?: string | null
+  agent_status?: string | null
+  mcp_servers?: string[]
+}
+
+export interface AgentTeamsProvider {
+  name: string
+  type: string
+  protocol: string | null
+  base_url: string
+  token_count: number
+  model_mapping: Record<string, string>
+}
+
+export interface AgentTeamsMcp {
+  name: string
+  gateway_state: string | null
+  transport: string | null
+  authorized_workers: string[]
+  tool_count: number
+  url: string
+}
+
+export interface AgentTeamsStatus {
+  connected: boolean
+  matrix_ready: boolean
+  primary_enabled: boolean
+  error: string | null
+  dashboard_url: string
+  higress_console_url: string
+  element_url: string
+  manager: AgentTeamsAgent | null
+  workers: AgentTeamsAgent[]
+  providers: AgentTeamsProvider[]
+  mcps: AgentTeamsMcp[]
+}
+
+interface AgentTeamsProviderInput {
+  name: string
+  type: string
+  protocol: 'openai/v1' | 'original'
+  api_key?: string
+  base_url?: string
+  verify_model?: string
+  model_mapping?: Record<string, string>
+  update?: boolean
+}
+
+interface AgentTeamsAgentPatch {
+  model?: string
+  model_provider?: string
+  runtime?: string
+  identity?: string
+  state?: 'Running' | 'Sleeping' | 'Stopped'
+}
+
+interface AgentTeamsWorkerInput {
+  name: string
+  identity: string
+  runtime: string
+  model: string
+  model_provider?: string
+  soul_text?: string
+  bind_makemoney_mcp?: boolean
+}
+
+interface AgentTeamsVerification {
+  ok: boolean
+  message: string
+}
+
 export interface TeamSession {
   id: number
   title: string
@@ -262,18 +349,63 @@ export interface TeamChatOptions {
   client_request_id?: string
 }
 
+export interface IntradayPoint {
+  timestamp: number
+  date: string
+  time: string
+  price: number
+  avg_price: number
+  volume: number
+  change_pct: number | null
+}
+
+export interface LiveQuoteTick {
+  symbol: string
+  name: string
+  price: number
+  prev_close: number | null
+  open: number | null
+  high: number | null
+  low: number | null
+  volume: number | null
+  amount: number | null
+  change: number | null
+  change_pct: number | null
+  date: string
+  as_of: string
+  is_trading_time: boolean
+  source: string
+}
+
+export interface LiveQuotesResponse { quotes: Record<string, LiveQuoteTick> }
+
+export interface IntradayChartResponse {
+  symbol: string
+  span: '1d' | '5d'
+  points: IntradayPoint[]
+  quote: (LiveQuoteTick & { is_live: boolean }) | null
+  source: string
+}
+
+export interface IndexIntradayResponse extends IntradayChartResponse {
+  code: string
+  name: string
+}
+
 export interface QuickStockChart {
   symbol: string
-  bars: { date: string; open: number; high: number; low: number; close: number; volume: number;
-    ma5?: number | null; ma20?: number | null; ma60?: number | null; pct_chg?: number | null }[]
+  bars: { date: string; open: number; high: number; low: number; close: number; volume: number | null;
+    ma5?: number | null; ma20?: number | null; ma60?: number | null; pct_chg?: number | null; is_intraday?: boolean }[]
   metadata: { source: string; actual_start: string | null; actual_end: string | null; as_of: string;
-    adjustment: string; volume_unit: string; stale: boolean }
+    adjustment: string; volume_unit: string; stale: boolean;
+    has_intraday_bar?: boolean; intraday_as_of?: string; intraday_source?: string }
+  quote?: LiveQuoteTick
   missing: string[]
 }
 
 export type ExecutionMode = 'NOTIFY_ONLY' | 'PAPER_AUTO'
 type ActiveStatus = 'ACTIVE' | 'PAUSED'
-export type MonitorRuleType = 'PRICE_BELOW' | 'PRICE_ABOVE' | 'CHANGE_PCT_BELOW' | 'CHANGE_PCT_ABOVE'
+export type MonitorRuleType = 'PRICE_BELOW' | 'PRICE_ABOVE' | 'CHANGE_PCT_BELOW' | 'CHANGE_PCT_ABOVE' | 'TRAILING_TAKE_PROFIT'
 
 export interface MonitorRuleInput {
   symbol: string
@@ -308,6 +440,8 @@ export interface MonitorStatus {
 
 export interface MonitorAlert {
   id: number
+  rule_id?: number | null
+  alert_type?: string
   symbol: string
   name: string
   severity: 'SUCCESS' | 'BLOCK' | 'WARN' | 'INFO'
@@ -316,6 +450,13 @@ export interface MonitorAlert {
   message: string
   is_read: boolean
   created_at: string
+}
+
+export interface MarketSectorMover {
+  name: string
+  change_pct: number
+  leader?: string
+  leader_pct?: number
 }
 
 export interface MarketRadar {
@@ -328,7 +469,36 @@ export interface MarketRadar {
   flat: number
   limit_up: number
   limit_down: number
-  top_sectors: { name: string; change_pct: number }[]
+  top_sectors: MarketSectorMover[]
+  bottom_sectors?: MarketSectorMover[]
+}
+
+export interface MarketOverviewIndex {
+  code: string
+  symbol: string
+  name: string
+  price: number
+  prev_close?: number | null
+  open?: number | null
+  high?: number | null
+  low?: number | null
+  volume?: number | null
+  amount?: number | null
+  change: number | null
+  change_pct: number | null
+  date?: string | null
+  as_of?: string | null
+  is_trading_time?: boolean
+  source?: string
+}
+
+export interface MarketOverviewResponse {
+  session: { status: string; label: string }
+  indices: MarketOverviewIndex[]
+  total_turnover_yuan: number | null
+  as_of: string | null
+  source: string | null
+  radar: MarketRadar | null
 }
 
 export interface HoldingInput {
@@ -429,6 +599,9 @@ export interface GuardianHolding extends GuardianHoldingRecord {
   current_price: number | null
   current_change_pct: number | null
   market_value: number | null
+  pnl?: number | null
+  pnl_pct?: number | null
+  today_pnl?: number | null
   risk: RiskEvidence[]
   quote_status: EvidenceStatus
   quote_as_of: string | null
@@ -455,6 +628,7 @@ export interface GuardianHoldingInput extends GuardianHoldingEdit {
 export interface GuardianOverview {
   account: GuardianAccount | null
   holdings: GuardianHolding[]
+  summary?: GuardianTodayResponse['summary']
   latest_briefing: (DailyBriefing & { summary_json: string }) | null
   pending_import_batches_count: number
   monitor_host: { heartbeat: string | null; status: 'OK' | 'STALE' | 'ERROR' }
@@ -463,6 +637,62 @@ export interface GuardianOverview {
     risk: Partial<Record<EvidenceStatus, number>>
     risk_coverage_gaps: number
   }
+}
+
+export interface GuardianTodayHolding extends GuardianHolding {
+  risk: (RiskEvidence & { is_unscanned: boolean; has_events: boolean })[]
+  today_pnl: number | null
+  pnl: number | null
+  pnl_pct: number | null
+}
+
+interface GuardianCoverageDomain {
+  exchange: string
+  symbol: string
+  domain: RiskEvidence['domain']
+  status: EvidenceStatus
+}
+
+export interface TodayEventItem {
+  type: 'RISK_EVENT' | 'MONITOR_ALERT'
+  id: number
+  item_key: string
+  symbol: string
+  title: string
+  occurred_at: string
+  exchange?: string
+  domain?: RiskEvidence['domain']
+  source?: string
+  source_url?: string | null
+}
+
+export interface GuardianTodayResponse extends Pick<GuardianOverview, 'account' | 'latest_briefing' | 'monitor_host' | 'pending_import_batches_count'> {
+  session_phase: 'PRE_MARKET' | 'INTRADAY' | 'POST_CLOSE' | 'CLOSED'
+  summary: {
+    holdings_count: number
+    total_market_value: number | null
+    total_cost: number | null
+    total_pnl: number | null
+    total_pnl_pct: number | null
+    today_pnl: number | null
+    cash: number | null
+    total_assets: number | null
+    quote_as_of: string | null
+  }
+  holdings: GuardianTodayHolding[]
+  events: TodayEventItem[]
+  dismissed_count: number
+  coverage_gaps: {
+    unscanned_symbols: string[]
+    failed_domains: GuardianCoverageDomain[]
+    stale_domains: GuardianCoverageDomain[]
+    partial_domains: GuardianCoverageDomain[]
+    total_unscanned: number
+    total_failed: number
+    unscanned_count: number
+    fetch_error_count: number
+  }
+  execution_alert: { is_halted: boolean; unresolved_unknown_count: number; halt_reason: string | null }
 }
 
 type HoldingImportSource = 'CSV' | 'EXCEL' | 'TEXT' | 'SCREENSHOT_OCR'
@@ -545,6 +775,26 @@ export interface GuardianManualTrade {
   stamp_duty: string | null
   transfer_fee: string | null
   fees: string | null
+}
+
+export type GuardianFillPeriod = 'today' | 'week' | 'all'
+
+export interface GuardianFillRecord {
+  id: string
+  record_id: number
+  account_id: number
+  batch_id: number | null
+  trade_date: string
+  trade_time: string | null
+  exchange: string
+  symbol: string
+  name: string
+  broker_trade_id: string
+  side: 'BUY' | 'SELL'
+  quantity: number
+  price: string
+  source_kind: 'MANUAL' | 'BROKER' | 'EXTERNAL' | 'DUAL_VERIFIED'
+  source_label: string
 }
 
 export interface ArmConditionInput {
@@ -660,7 +910,7 @@ export interface LlmTestOverrides {
 }
 
 export interface DeploymentInput {
-  strategy_id: 'dual_ma' | 'macd_volume' | 'boll_reversion' | 'rsi_trend'
+  strategy_id: 'dual_ma' | 'macd_volume' | 'boll_reversion' | 'rsi_trend' | 'rsi_mean_reversion' | 'volume_breakout'
   strategy_name?: string
   symbol: string
   stock_name: string
@@ -789,11 +1039,36 @@ async function localFetch(path: string, init?: RequestInit): Promise<Response> {
   return fetch(path, requestInit)
 }
 
+function cloudFetch(path: string, init?: RequestInit): Promise<Response> {
+  const endpoint = path.split('?')[0]
+  const method = init?.method ?? 'GET'
+  const allowed = method === 'GET'
+    ? /^(?:\/health|\/api\/market\/(?:overview|radar|indices\/[^/]+\/intraday)|\/api\/stocks\/(?:lookup|search|quotes\/live|[^/]+\/(?:profile|chart|intraday|overview))|\/api\/strategies\/templates)$/.test(endpoint)
+    : method === 'POST' && /^(?:\/api\/strategies\/backtest|\/api\/cloud\/(?:llm\/(?:test|models|analyze)|team\/chat))$/.test(endpoint)
+  if (!allowed) return Promise.reject(new ApiError(400, '该接口仅适用于本地部署。'))
+  if (endpoint.startsWith('/api/cloud/') && window.location.protocol !== 'https:') {
+    return Promise.reject(new ApiError(400, '云端模型接口需要 HTTPS 连接。'))
+  }
+  return fetch(path, { ...init, cache: 'no-store', credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' } })
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await localFetch(path, init)
+  const res = await (isCloudMode ? cloudFetch(path, init) : localFetch(path, init))
   if (!res.ok) throw await requestError(res)
   return res.json()
 }
+
+export function cloudPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  if (!isCloudMode) return Promise.reject(new ApiError(400, '该接口仅适用于云端模式。'))
+  return request<T>(path, { method: 'POST', body: JSON.stringify(body), signal })
+}
+
+export const testCloudLlm = (target: CloudLlmTarget) =>
+  cloudPost<{ ok: boolean; model: string; reply: string }>('/api/cloud/llm/test', target)
+
+export const fetchCloudLlmModels = (target: CloudLlmTarget) =>
+  cloudPost<{ source: string; models: string[] }>('/api/cloud/llm/models', target)
 
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams()
@@ -810,7 +1085,13 @@ export async function streamTeamChat(
   signal?: AbortSignal,
   options?: TeamChatOptions,
 ): Promise<void> {
-  const res = await localFetch(`/api/team/sessions/${sessionId}/chat`, {
+  const res = isCloudMode ? await (async () => {
+    const llm_config = buildCloudLlmPayload()
+    if (!llm_config.default_target) throw new ApiError(400, '请先配置你的大模型 API Key。')
+    const context = await beginCloudChat(sessionId, message, options, signal)
+    return cloudFetch('/api/cloud/team/chat', { method: 'POST', signal,
+      body: JSON.stringify({ session_id: sessionId, message, ...context, llm_config, options }) })
+  })() : await localFetch(`/api/team/sessions/${sessionId}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message, ...options }),
@@ -830,7 +1111,12 @@ export async function streamTeamChat(
       if (line.startsWith('event:')) event = line.slice(6).trim() || 'message'
       if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
     }
-    if (data.length) onEvent(event, JSON.parse(data.join('\n')))
+    if (!data.length) return
+    const value = JSON.parse(data.join('\n'))
+    if (isCloudMode && (event === 'message' || event === 'artifact')) {
+      return saveCloudChatEvent(sessionId, event, value).then(() => onEvent(event, value))
+    }
+    onEvent(event, value)
   }
 
   try {
@@ -840,20 +1126,24 @@ export async function streamTeamChat(
       buffer += decoder.decode(value, { stream: true })
       let boundary = /\r?\n\r?\n/.exec(buffer)
       while (boundary) {
-        dispatch(buffer.slice(0, boundary.index))
+        const saved = dispatch(buffer.slice(0, boundary.index))
+        if (saved) await saved
         buffer = buffer.slice(boundary.index + boundary[0].length)
         boundary = /\r?\n\r?\n/.exec(buffer)
       }
     }
     buffer += decoder.decode()
-    if (buffer.trim()) dispatch(buffer)
+    if (buffer.trim()) {
+      const saved = dispatch(buffer)
+      if (saved) await saved
+    }
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 }
 
-export const api = {
+const localApi = {
   confirmResearchAction: (sessionId: number, artifactId: number, input?: Record<string, unknown>) =>
     request<{ rule_id?: number; holding_id?: number; account_id?: number; message?: string }>(
       `/api/team/sessions/${sessionId}/research/${artifactId}/confirm`,
@@ -872,14 +1162,18 @@ export const api = {
   setMonitorRuleStatus: (id: number, status: ActiveStatus) =>
     request<MonitorRule>(`/api/monitor/rules/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   deleteMonitorRule: (id: number) => request<{ ok: boolean }>(`/api/monitor/rules/${id}`, { method: 'DELETE' }),
-  scanMonitorNow: () => request<
+  scanMonitorNow: (remindersOnly = false) => request<
     { skipped: false; checked_rules: number; triggered_rules: number; anomalies: number } |
     { skipped: true; reason: string }
-  >('/api/monitor/scan-now', { method: 'POST' }),
+  >(`/api/monitor/scan-now${remindersOnly ? '?reminders_only=true' : ''}`, { method: 'POST' }),
   listMonitorAlerts: () => request<MonitorAlert[]>('/api/monitor/alerts'),
   markMonitorAlertsRead: () => request<{ ok: boolean }>('/api/monitor/alerts/read-all', { method: 'POST' }),
 
   getMarketRadar: (signal?: AbortSignal) => request<MarketRadar>('/api/market/radar', { signal }),
+  getMarketOverview: (includeRadar = true, signal?: AbortSignal) =>
+    request<MarketOverviewResponse>(`/api/market/overview${query({ include_radar: includeRadar ? 'true' : 'false' })}`, { signal, cache: 'no-store' }),
+  getIndexIntraday: (code: string, span: IntradayChartResponse['span'] = '1d', signal?: AbortSignal) =>
+    request<IndexIntradayResponse>(`/api/market/indices/${encodeURIComponent(code)}/intraday${query({ span })}`, { signal, cache: 'no-store' }),
   listRealHoldings: (signal?: AbortSignal) => request<RealHolding[]>('/api/real-holdings', { signal }),
   createRealHolding: (payload: HoldingInput) =>
     request<HoldingInput & { id: number }>('/api/real-holdings', { method: 'POST', body: JSON.stringify(payload) }),
@@ -896,6 +1190,10 @@ export const api = {
     request<GuardianAccount>('/api/guardian/accounts', { method: 'POST', body: JSON.stringify(payload) }),
   getGuardianOverview: (accountId?: number, signal?: AbortSignal) =>
     request<GuardianOverview>(`/api/guardian/overview${query({ account_id: accountId })}`, { signal }),
+  getGuardianToday: (accountId?: number, signal?: AbortSignal) =>
+    request<GuardianTodayResponse>(`/api/guardian/today${query({ account_id: accountId })}`, { signal }),
+  ackTodayItem: (payload: { account_id?: number; item_key: string; action: 'ACK' | 'SNOOZE_CLOSE' | 'UNACK' }) =>
+    request<{ ok: boolean }>('/api/guardian/today/items/ack', { method: 'POST', body: JSON.stringify(payload) }),
   upsertGuardianHolding: (accountId: number, payload: GuardianHoldingInput) =>
     request<GuardianHoldingMutation>(`/api/guardian/accounts/${accountId}/holdings`, {
       method: 'POST', body: JSON.stringify(payload),
@@ -913,6 +1211,10 @@ export const api = {
     request<{ account_id: number; scans: RiskEvidence[] }>('/api/guardian/risk-scan', {
       method: 'POST', body: JSON.stringify({ account_id: accountId }),
     }),
+  getStockRiskEvidence: (symbol: string, signal?: AbortSignal) =>
+    request<{ items: RiskEvidence[] }>(`/api/guardian/stocks/${encodeURIComponent(symbol)}/risk`, { signal }),
+  scanStockRiskEvidence: (symbol: string) =>
+    request<{ items: RiskEvidence[] }>(`/api/guardian/stocks/${encodeURIComponent(symbol)}/risk`, { method: 'POST' }),
   previewHoldingImport: (payload: HoldingImportInput | FormData) =>
     request<HoldingImportPreview>('/api/holding-imports/preview', {
       method: 'POST', body: payload instanceof FormData ? payload : JSON.stringify(payload),
@@ -923,6 +1225,8 @@ export const api = {
     }),
   listGuardianManualTrades: (accountId: number, signal?: AbortSignal) =>
     request<GuardianManualTrade[]>(`/api/guardian/accounts/${accountId}/manual-trades`, { signal }),
+  getGuardianFills: (accountId: number, params?: { period?: GuardianFillPeriod; symbol?: string }, signal?: AbortSignal) =>
+    request<GuardianFillRecord[]>(`/api/guardian/accounts/${accountId}/fills${query({ ...params })}`, { signal }),
 
   getExecutionStatus: (accountId?: number, signal?: AbortSignal) =>
     request<ExecutionStatus>(`/api/execution/status${query({ account_id: accountId })}`, { signal }),
@@ -979,6 +1283,25 @@ export const api = {
       '/api/journal/ai-review', { method: 'POST', body: JSON.stringify(payload) },
   ),
 
+
+  getAgentTeamsStatus: (signal?: AbortSignal) => request<AgentTeamsStatus>('/api/agentteams/status', { signal }),
+  saveAgentTeamsProvider: (payload: AgentTeamsProviderInput) =>
+    request<{ ok: boolean; name: string; verification?: AgentTeamsVerification }>('/api/agentteams/providers', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  verifyAgentTeamsProvider: (name: string, model: string) =>
+    request<AgentTeamsVerification>(`/api/agentteams/providers/${encodeURIComponent(name)}/verify`, {
+      method: 'POST', body: JSON.stringify({ model }),
+    }),
+  updateAgentTeamsAgent: (kind: 'manager' | 'worker', name: string, patch: AgentTeamsAgentPatch) =>
+    request<{ ok: boolean; name: string }>(`/api/agentteams/agents/${kind}/${encodeURIComponent(name)}`, {
+      method: 'PATCH', body: JSON.stringify(patch),
+    }),
+  createAgentTeamsWorker: (payload: AgentTeamsWorkerInput) =>
+    request<{ ok: boolean; name: string; notes: string[] }>('/api/agentteams/workers', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+
   getTeamRoster: (signal?: AbortSignal) => request<TeamRosterResponse>('/api/team/roster', { signal }),
   listTeamSessions: (signal?: AbortSignal) => request<TeamSession[]>('/api/team/sessions', { signal }),
   createTeamSession: (title?: string, signal?: AbortSignal) =>
@@ -1005,6 +1328,10 @@ export const api = {
     request<StockOverview>(`/api/stocks/${encodeURIComponent(symbol)}/overview?days=${days}`, { signal }),
   getQuickStockChart: (symbol: string, days = 60, signal?: AbortSignal) =>
     request<QuickStockChart>(`/api/stocks/${encodeURIComponent(symbol)}/chart${query({ days })}`, { signal }),
+  getStockIntraday: (symbol: string, span: IntradayChartResponse['span'] = '1d', signal?: AbortSignal) =>
+    request<IntradayChartResponse>(`/api/stocks/${encodeURIComponent(symbol)}/intraday${query({ span })}`, { signal, cache: 'no-store' }),
+  getLiveQuotes: (symbols: string[], signal?: AbortSignal) =>
+    request<LiveQuotesResponse>(`/api/stocks/quotes/live${query({ symbols: symbols.join(',') })}`, { signal, cache: 'no-store' }),
   analyzeStock: (symbol: string, createProposal = true) =>
     request<{ report: AnalysisReport; proposal: TradeProposal | null }>(
       `/api/stocks/${encodeURIComponent(symbol)}/analyze`,
@@ -1054,6 +1381,17 @@ export const api = {
       method: 'POST', body: overrides === undefined ? undefined : JSON.stringify(overrides),
     }),
   getLlmModels: () => request<{ source: string; models: string[] }>('/api/settings/models'),
+}
+
+export const api: typeof localApi & { testCloudLlm: typeof testCloudLlm; fetchCloudLlmModels: typeof fetchCloudLlmModels } = {
+  ...localApi,
+  ...(isCloudMode ? {
+    ...cloudApi,
+    getStockOverview: async (symbol: string, days?: number, signal?: AbortSignal) =>
+      overlayStockOverview(await localApi.getStockOverview(symbol, days, signal)),
+  } : {}),
+  testCloudLlm,
+  fetchCloudLlmModels,
 }
 
 export function fmtPct(val: number | null | undefined, showSign = true): string {

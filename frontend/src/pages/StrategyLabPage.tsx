@@ -14,7 +14,7 @@ import { MarkdownView } from '../components/MarkdownView'
 import { StockSearchSelect } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
 import { WorkbenchDialog } from '../components/WorkbenchDialog'
-import { fieldClass, primaryButton, secondaryButton } from '../components/workbenchStyles'
+import { fieldClass, primaryButton, secondaryButton, selectClass } from '../components/workbenchStyles'
 import type { StrategyFocus } from '../navigation'
 
 const formatPercent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 })
@@ -183,9 +183,9 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-900">策略实验室（A 股合规回测 & AI 诊断）</h1>
-        <p className="mt-0.5 text-sm text-zinc-500">
-          内置 A 股 T+1、涨跌停一字板限制、100 股整手、万2.5佣金与卖出印花税，并由 DeepSeek 输出策略归因与调优建议
+        <h2 className="text-base font-semibold text-zinc-900">策略回测与 AI 诊断</h2>
+        <p className="font-num mt-0.5 text-sm text-zinc-500">
+          内置 A 股 T+1、涨跌停一字板限制、100 股整手、万2.5佣金与卖出印花税，并由 AI 输出策略归因与调优建议
         </p>
       </div>
 
@@ -202,7 +202,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
             <select
               value={strategyId}
               onChange={(e) => setStrategyId(e.target.value)}
-              className="mt-1.5 w-full truncate rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-[#1D4ED8]"
+              className="mt-1.5 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-[#1D4ED8]"
             >
               {!selectedTemplate && (
                 <option value={strategyId}>
@@ -237,7 +237,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
             <select
               value={days}
               onChange={(e) => setDays(Number(e.target.value))}
-              className="font-num mt-1.5 w-full truncate rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-[#1D4ED8]"
+              className="font-num mt-1.5 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-[#1D4ED8]"
             >
               <option value={120}>近 120 交易日 (~半年)</option>
               <option value={240}>近 240 交易日 (~1年)</option>
@@ -330,7 +330,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
               <p className="mt-1 text-xs text-zinc-500">{activeRun.stock_name} <span className="font-num">{activeRun.symbol}</span></p>
             </div>
             {deployedRunId === activeRun.id ? (
-              <button type="button" className={secondaryButton} onClick={onOpenMonitor}>前往已部署自动策略 <ArrowUpRight size={15} strokeWidth={1.5} aria-hidden="true" /></button>
+              <button type="button" className={secondaryButton} onClick={onOpenMonitor}>前往已部署策略 <ArrowUpRight size={15} strokeWidth={1.5} aria-hidden="true" /></button>
             ) : (
               <button type="button" className={primaryButton} onClick={() => {
                 setAllocatedCapital('100000')
@@ -350,7 +350,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
                   <input required type="number" min="0.01" step="0.01" value={allocatedCapital} onChange={(event) => setAllocatedCapital(event.target.value)} className={`font-num ${fieldClass}`} />
                 </label>
                 <label className="block text-sm font-medium">执行模式
-                  <select value={executionMode} onChange={(event) => setExecutionMode(event.target.value as ExecutionMode)} className={fieldClass}>
+                  <select value={executionMode} onChange={(event) => setExecutionMode(event.target.value as ExecutionMode)} className={selectClass}>
                     <option value="NOTIFY_ONLY">仅推送提醒（生成待确认提案）</option>
                     <option value="PAPER_AUTO">模拟全自动（通过风控后执行）</option>
                   </select>
@@ -447,7 +447,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-900">
                   <Sparkles className="h-4 w-4 text-[#1D4ED8]" aria-hidden="true" />
-                  DeepSeek 策略归因与优化诊断
+                  AI 策略归因与优化诊断
                 </h2>
                 <button
                   onClick={() => void diagnoseRun(activeRun.id)}
@@ -461,7 +461,7 @@ export function StrategyLabPage({ focus, onOpenMonitor }: { focus?: StrategyFocu
                 {diagnosis?.diagnosing ? (
                   <p className="flex items-center gap-2 text-slate-600" role="status">
                     <LoaderCircle className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
-                    DeepSeek 正在诊断…
+                    AI 正在诊断…
                   </p>
                 ) : (
                   <>

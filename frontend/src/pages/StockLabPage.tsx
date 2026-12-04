@@ -9,13 +9,14 @@ import {
   X,
   BellPlus,
 } from 'lucide-react'
-import { api, fmtChinaTime, fmtPct, fmtYuan, pctClass, ratingMeta, type AccountSummary, type GuardianHolding, type JournalMemory, type RiskEvidence, type StockOverview, type TradeProposal, type WatchlistRow } from '../api/client'
+import { api, fmtChinaTime, fmtPct, fmtYuan, pctClass, ratingMeta, type AccountSummary, type GuardianHolding, type JournalMemory, type StockOverview, type TradeProposal, type WatchlistRow } from '../api/client'
 import { KlineChart } from '../components/KlineChart'
 import { RiskChecks } from '../components/RiskChecks'
 import { StockSearchSelect, type SelectedStock } from '../components/StockSearchSelect'
 import { useToast } from '../components/Toast'
 import { MonitorRuleDialog } from '../components/MonitorRuleDialog'
 import { panelClass, secondaryButton } from '../components/workbenchStyles'
+import { humanizeStatusText, riskDomainLabel, riskEvidenceStatus } from '../humanize'
 
 interface Props {
   symbol: string
@@ -34,10 +35,6 @@ const actionLabels: Record<string, string> = {
   BUY: '建议买入',
   HOLD: '中性持有 / 观望',
   SELL: '建议卖出',
-}
-
-const riskDomains: Record<RiskEvidence['domain'], string> = {
-  DISCLOSURE: '公告', REDUCTION: '减持', UNLOCK: '解禁', FINANCIAL: '财务', FUND_FLOW: '资金流',
 }
 
 function StockGuardianContext({ accountId, symbol }: { accountId: number; symbol: string }) {
@@ -77,18 +74,21 @@ function StockGuardianContext({ accountId, symbol }: { accountId: number; symbol
         {holding.quote_as_of && <> · 行情 <time dateTime={holding.quote_as_of}>{fmtChinaTime(holding.quote_as_of)}</time></>}
       </p>
       <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
-        {holding.risk.map((item) => <li key={item.domain} className="rounded-lg border border-zinc-200 bg-slate-50 px-2.5 py-2 text-xs">
-          <p className="flex flex-wrap items-center gap-1.5 font-medium">{riskDomains[item.domain]}
-            <span className={item.status === 'OK' ? 'text-blue-800' : 'text-amber-800'}>{item.status}</span>
-          </p>
-          <p className="mt-1 break-words text-zinc-600">{item.verdict}</p>
-          {item.as_of && <time dateTime={item.as_of} className="font-num mt-1 block text-zinc-600">{fmtChinaTime(item.as_of)}</time>}
-          {item.events.slice(0, 2).map((entry) => <div key={entry.id} className="mt-1 break-words">
-            {entry.source_url && /^https?:\/\//i.test(entry.source_url)
-              ? <a href={entry.source_url} target="_blank" rel="noreferrer" className="text-[#1D4ED8] underline">{entry.title}</a>
-              : <span className="text-zinc-700">{entry.title}</span>}
-          </div>)}
-        </li>)}
+        {holding.risk.map((item) => {
+          const status = riskEvidenceStatus(item)
+          return <li key={item.domain} className="rounded-lg border border-zinc-200 bg-slate-50 px-2.5 py-2 text-xs">
+            <p className="flex flex-wrap items-center gap-1.5 font-medium">{riskDomainLabel(item.domain)}
+              <span className={status.tone === 'warning' ? 'text-amber-800' : 'text-zinc-600'}>{status.label}</span>
+            </p>
+            {item.fetch_id != null && <p className="mt-1 break-words text-zinc-600">{humanizeStatusText(item.verdict)}</p>}
+            {item.as_of && <time dateTime={item.as_of} className="font-num mt-1 block text-zinc-600">{fmtChinaTime(item.as_of)}</time>}
+            {item.events.slice(0, 2).map((entry) => <div key={entry.id} className="mt-1 break-words">
+              {entry.source_url && /^https?:\/\//i.test(entry.source_url)
+                ? <a href={entry.source_url} target="_blank" rel="noreferrer" className="text-[#1D4ED8] underline">{entry.title}</a>
+                : <span className="text-zinc-700">{entry.title}</span>}
+            </div>)}
+          </li>
+        })}
       </ul>
     </>}
     {memories && <div className="border-t border-zinc-200 pt-3">
@@ -284,7 +284,7 @@ export function StockLabPage({ symbol, stockName, embedded, watchlist, watchlist
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white transition hover:bg-[#1E40AF] active:translate-y-[1px] disabled:opacity-60"
             >
               <Sparkles className="h-4 w-4" />
-              {analyzing ? 'DeepSeek 投委会辩论中...' : '运行多智能体深度诊股'}
+              {analyzing ? 'AI 投委会分析中…' : '运行多智能体深度诊股'}
             </button>
           </div>
       </div>
@@ -322,7 +322,7 @@ export function StockLabPage({ symbol, stockName, embedded, watchlist, watchlist
         </div>
       </div>}
 
-      {guardianAccountId !== undefined && <StockGuardianContext key={`${guardianAccountId}:${activeSymbol}`} accountId={guardianAccountId} symbol={activeSymbol} />}
+      {!embedded && guardianAccountId !== undefined && <StockGuardianContext key={`${guardianAccountId}:${activeSymbol}`} accountId={guardianAccountId} symbol={activeSymbol} />}
 
       {loading && !overview ? (
         <div className="h-96 animate-pulse rounded-xl border border-zinc-200 bg-white" />
@@ -428,7 +428,7 @@ export function StockLabPage({ symbol, stockName, embedded, watchlist, watchlist
 
           {/* Stock Title + Key Deterministic Metrics */}
           <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-            <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-zinc-100 pb-4">
+            {embedded ? <h2 className="text-sm font-semibold text-zinc-900">技术指标与估值</h2> : <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-zinc-100 pb-4">
               <div className="flex items-baseline gap-3">
                 <h1 className="text-2xl font-semibold tracking-tight text-zinc-900">{overview.name}</h1>
                 <span className="font-num text-sm text-zinc-400">{overview.symbol}</span>
@@ -444,7 +444,7 @@ export function StockLabPage({ symbol, stockName, embedded, watchlist, watchlist
                   {fmtPct(changePct)}
                 </span>
               </div>
-            </div>
+            </div>}
 
             <div className={`mt-4 grid grid-cols-2 gap-4 ${embedded ? '' : 'sm:grid-cols-4 lg:grid-cols-8'}`}>
               {[

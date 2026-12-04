@@ -1,14 +1,17 @@
 import { useMemo, useState } from 'react'
-import { ArrowDownToLine, ArrowUpRight, BarChart3, BookOpenText, Braces, CandlestickChart, ChartNoAxesCombined, CircleAlert, FlaskConical, LineChart, MoveHorizontal, Table2 } from 'lucide-react'
-import type { ChartContext, TeamArtifact } from '../api/client'
+import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, BookOpenText, Braces, CandlestickChart, ChartNoAxesCombined, CircleAlert, LineChart, MoveHorizontal, Table2 } from 'lucide-react'
+import type { ChartContext, RiskEvidence, TeamArtifact } from '../api/client'
+import { humanizeStatusText, riskDomainLabel } from '../humanize'
+import { holdingReferenceLines, type ChartHolding } from './QuickPriceChart'
 import { ResearchChart, asRecord, asRows, dateValue, numberValue, type ResearchLine, type ResearchMarker, type ResearchRow } from './ResearchChart'
 
 export const evidenceLabels: Record<string, string> = {
-  kline: '区间行情', compare: '证券对比', event_study: '事件研究', strategy: '策略回测',
+  kline: '区间行情', intraday: '分时行情', compare: '证券对比', event_study: '事件研究', strategy: '策略回测',
   strategy_draft: '策略规则', missing: '资料覆盖', explanation: '概念说明', market: '市场概览',
   portfolio: '持仓与风险', events: '事件时间线', reminder_draft: '提醒预览', holding_draft: '持仓记录预览',
   reminder: '提醒预览', holding: '持仓记录预览',
   variant: '策略版本对比', variant_compare: '策略版本对比', strategy_compare: '策略版本对比',
+  table: '数据表格', metrics: '统计摘要',
 }
 
 const labels: Record<string, string> = {
@@ -33,13 +36,19 @@ const labels: Record<string, string> = {
   min_commission: '最低佣金', stamp_duty_rate: '印花税率（小数）', slippage_pct: '滑点费率（小数）', multiplier: '量能倍数',
   window: '回看交易日', fast: '快线窗口', slow: '慢线窗口', recent_bars: '最近行情根数',
   market_value: '已知市值', weight_pct: '已知市值占比', quote_time: '报价时间', avg_cost: '每股成本',
-  updated_at: '更新时间', advancing: '上涨', declining: '下跌', limit_up: '涨停', limit_down: '跌停',
+  domain: '风险类别', detail: '数据说明', fetch_id: '核查记录', completeness: '资料覆盖', verdict: '核查结论',
+  updated_at: '更新时间', stale: '需刷新', advancing: '上涨', declining: '下跌', limit_up: '涨停', limit_down: '跌停',
   field: '参数', before: '变更前', after: '变更后', side: '方向', price: '价格', amount: '金额', cause: '变动原因',
   after_return_pct: '变更后观察收益率', after_realized_pnl: '变更后成交损益', realized_pnl: '已实现损益',
   exit_at: '退出撮合时间', rolling: '滚动窗口', ma_windows: '均线窗口', fingerprint: '数据指纹', mode: '研究方式',
   combine: '入场条件关系', exit_combine: '退出条件关系', conditions: '入场条件', exit_conditions: '退出条件',
   threshold_pct: '收益率门槛（%）', lag: '时滞交易日', value: '数值',
   drawdown_peak: '回撤峰值日', drawdown_trough: '回撤谷值日', left: '实际值', right: '比较阈值',
+  avg_price: '分时均价', avg_price_basis: '均价口径', mean_close: '平均收盘价', median_close: '收盘价中位数', vwap: '成交量加权收盘价',
+  period_change_pct: '区间涨跌幅', first_open: '首日开盘价', first_close: '首日收盘价', last_close: '末日收盘价',
+  period_high: '区间最高价', period_low: '区间最低价', period_high_date: '最高价日期', period_low_date: '最低价日期',
+  max_drawdown_peak_date: '回撤峰值日', max_drawdown_trough_date: '回撤谷值日',
+  avg_volume: '平均成交量', total_volume: '总成交量', latest_ma: '末日均线',
 }
 
 const conditionLabels: Record<string, string> = {
@@ -49,11 +58,12 @@ const conditionLabels: Record<string, string> = {
   return_above: '区间涨幅高于阈值', return_below: '区间涨幅低于阈值', compare: '自定义比较条件',
 }
 
-const colors = ['#14684f', '#5576bc', '#ac7526', '#a15180', '#657173']
+const colors = ['#1D4ED8', '#0369A1', '#AC7526', '#A15180', '#64748B']
 const formatNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
 const text = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value) : ''
 const displayValues: Record<string, string> = {
   qfq: '前复权', hfq: '后复权', none: '不复权', daily: '日频', CNY: '人民币',
+  turnover: '成交量加权', sample_mean: '分钟价格算术平均',
   complete: '完整', partial: '部分', empty: '空', incomplete: '未达到完整观察期', gap: '观察期有缺口',
   BUY: '买入', SELL: '卖出', signal_removed: '信号被筛除', signal_added: '新增信号', position_path: '持仓路径变化',
   open: '开盘', close: '收盘', all: '同时满足', any: '至少满足一条',
@@ -69,7 +79,7 @@ function cellText(value: unknown, key = ''): string {
   }
   if (Array.isArray(value)) return value.map(item => cellText(item)).join('、') || '—'
   if (typeof value === 'object') return Object.entries(asRecord(value)).map(([name, item]) => `${labels[name] ?? name} ${cellText(item, name)}`).join(' · ')
-  return displayValues[String(value)] ?? String(value)
+  return displayValues[String(value)] ?? humanizeStatusText(String(value))
 }
 
 function sortedRows(value: unknown) {
@@ -87,50 +97,141 @@ function numericList(value: unknown) {
   return Array.isArray(value) ? value.flatMap(item => numberValue(item) ?? []) : []
 }
 
-function ResearchTable({ title, rows, onPick, selected }: {
+type MetricCard = { label: string; value: string; note?: string; tone?: 'neutral' | 'up' | 'down' | 'accent' }
+
+function MetricCardsGrid({ items }: { items: MetricCard[] }) {
+  return <dl className="research-kpi-grid">
+    {items.map((item, index) => <div key={index} className="research-kpi-card">
+      <dt>{item.label}</dt>
+      <dd className="font-num" data-tone={item.tone || 'neutral'}>{item.value}</dd>
+      {item.note && <small className="font-num">{item.note}</small>}
+    </div>)}
+  </dl>
+}
+
+function klineCards(stats: ResearchRow, start: string, end: string): MetricCard[] {
+  const cards: MetricCard[] = []
+  const rangeNote = (first: string, last: string) => first && last ? first + ' 至 ' + last : undefined
+  const yuan = (value: number) => formatNumber.format(value) + ' 元'
+  const change = numberValue(stats.period_change_pct)
+  const mean = numberValue(stats.mean_close)
+  const median = numberValue(stats.median_close)
+  const vwap = numberValue(stats.vwap)
+  const last = numberValue(stats.last_close)
+  const first = numberValue(stats.first_close)
+  const drawdown = numberValue(stats.max_drawdown_pct)
+  if (change != null) cards.push({
+    label: '区间涨跌幅', value: (change > 0 ? '+' : '') + formatNumber.format(change) + '%',
+    tone: change > 0 ? 'up' : change < 0 ? 'down' : 'neutral', note: rangeNote(start, end),
+  })
+  if (mean != null) cards.push({ label: '平均收盘价', value: yuan(mean), note: median != null ? '中位数 ' + yuan(median) : undefined })
+  if (vwap != null) cards.push({ label: '加权均价 VWAP', value: yuan(vwap), note: '成交量加权' })
+  if (last != null) cards.push({ label: '末日收盘', value: yuan(last), note: first != null ? '首日 ' + yuan(first) : undefined })
+  const averages = Object.entries(asRecord(stats.latest_ma))
+    .sort(([a], [b]) => Number(a.slice(2)) - Number(b.slice(2)))
+    .flatMap(([key, raw]) => {
+      const value = numberValue(raw)
+      return /^ma\d+$/i.test(key) && value != null ? [key.toUpperCase() + ' ' + formatNumber.format(value)] : []
+    })
+  const primaryIndex = averages.findIndex(value => value.startsWith('MA5 '))
+  const [primary] = averages.splice(Math.max(0, primaryIndex), 1)
+  if (primary) cards.push({ label: '最新均线', value: primary, note: averages.join(' / ') || undefined })
+  if (drawdown != null) cards.push({
+    label: '最大回撤', value: drawdown > 0 ? '-' + formatNumber.format(drawdown) + '%' : '0%',
+    tone: drawdown > 0 ? 'down' : 'neutral',
+    note: rangeNote(text(stats.max_drawdown_peak_date), text(stats.max_drawdown_trough_date)),
+  })
+  return cards
+}
+
+const tableColumns = (rows: ResearchRow[], columns: string[] = []) => [...new Set([...columns, ...rows.flatMap(Object.keys)])]
+const tableDate = (row: ResearchRow) => dateValue(row) || dateValue({ date: row['日期'] ?? row['交易日'] })
+
+function downloadCsv(filename: string, columns: string[], rows: ResearchRow[]) {
+  const escapeCell = (value: unknown) => {
+    const cell = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value)
+    return /[",\n\r]/.test(cell) ? '"' + cell.replace(/"/g, '""') + '"' : cell
+  }
+  const csv = [columns, ...rows.map(row => columns.map(key => row[key]))]
+    .map(row => row.map(escapeCell).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }))
+  const download = document.createElement('a')
+  download.href = url
+  download.download = filename
+  download.click()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+function ResearchTable({ title, rows, columns, onPick, selected, sortable }: {
   title: string
   rows: ResearchRow[]
+  columns?: string[]
   onPick?: (date: string) => void
   selected?: ChartContext
+  sortable?: boolean
 }) {
   const [page, setPage] = useState(0)
-  const columns = [...new Set(rows.flatMap(Object.keys))]
+  const [sort, setSort] = useState<{ key: string; ascending: boolean }>()
+  const orderedColumns = tableColumns(rows, columns)
   const dataRows = rows.filter(row => Object.keys(row).length)
+  if (sort) dataRows.sort((left, right) => {
+    const a = left[sort.key]
+    const b = right[sort.key]
+    if (a == null || b == null) return Number(a == null) - Number(b == null)
+    const aNumber = numberValue(a)
+    const bNumber = numberValue(b)
+    const order = aNumber != null && bNumber != null ? aNumber - bNumber : String(a).localeCompare(String(b), 'zh-CN', { numeric: true })
+    return sort.ascending ? order : -order
+  })
   const pageSize = 80
   const lastPage = Math.max(0, Math.ceil(dataRows.length / pageSize) - 1)
   const activePage = Math.min(page, lastPage)
-  if (!columns.length) return <p className="research-muted">当前没有可展示的记录。</p>
+  if (!orderedColumns.length) return <p className="research-muted">当前没有可展示的记录。</p>
   return (
     <>
       <div className="research-table-scroll" role="region" tabIndex={0} aria-label={title}>
-      <table className="research-table">
+      <table className="research-table font-num">
         <caption className="sr-only">{title}</caption>
-        <thead><tr>{onPick && <th scope="col">选择</th>}{columns.map(key => <th scope="col" key={key}>{labels[key] ?? key.toUpperCase().replace(/^MA(\d+)$/, 'MA$1')}</th>)}</tr></thead>
+        <thead><tr>{onPick && <th scope="col">选择</th>}{orderedColumns.map(key => {
+          const label = sortable ? key : labels[key] ?? key.toUpperCase()
+          const direction = sort?.key === key ? sort.ascending ? 'ascending' : 'descending' : undefined
+          const Icon = direction === 'ascending' ? ArrowUp : direction === 'descending' ? ArrowDown : ArrowUpDown
+          return <th scope="col" key={key} aria-sort={direction}>{sortable ? <button type="button" className="research-sort-column"
+            onClick={() => { setSort({ key, ascending: sort?.key !== key || !sort.ascending }); setPage(0) }}>{label}<Icon size={12} aria-hidden="true" /></button> : label}</th>
+        })}</tr></thead>
         <tbody>{dataRows.slice(activePage * pageSize, (activePage + 1) * pageSize).map((row, index) => {
-          const date = dateValue(row)
+          const date = sortable ? tableDate(row) : dateValue(row)
           const active = Boolean(date && (date === selected?.date || (selected?.start_date && selected.end_date && date >= selected.start_date && date <= selected.end_date)))
           return <tr key={index} className={active ? 'row-selected' : undefined}>
             {onPick && <td>{date && <button type="button" aria-label={`选择 ${date}`} aria-pressed={active} onClick={() => onPick(date)}>{date}</button>}</td>}
-            {columns.map(key => <td key={key}>{(key === 'url' || key === 'link') && /^https?:\/\//i.test(text(row[key])) ?
+            {orderedColumns.map(key => <td key={key}>{(key === 'url' || key === 'link') && /^https?:\/\//i.test(text(row[key])) ?
               <a href={text(row[key])} target="_blank" rel="noreferrer">原文<ArrowUpRight size={11} /></a> : cellText(row[key], key)}</td>)}
           </tr>
         })}</tbody>
       </table>
       </div>
       {lastPage > 0 && <div className="research-pagination"><button className="research-secondary" type="button" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>上一页</button>
-        <span>{activePage * pageSize + 1}–{Math.min((activePage + 1) * pageSize, dataRows.length)} / {dataRows.length} 行</span>
+        <span className="font-num">{activePage * pageSize + 1}–{Math.min((activePage + 1) * pageSize, dataRows.length)} / {dataRows.length} 行</span>
         <button className="research-secondary" type="button" disabled={activePage === lastPage} onClick={() => setPage(activePage + 1)}>下一页</button></div>}
     </>
   )
 }
 
-function EvidenceSection({ title, rows, onPick, selected }: {
+function EvidenceSection({ title, rows, columns, exportName, onPick, selected }: {
   title: string
   rows: ResearchRow[]
+  columns?: string[]
+  exportName?: string
   onPick?: (date: string) => void
   selected?: ChartContext
 }) {
-  return <section className="research-block"><h3>{title}</h3><ResearchTable title={title} rows={rows} onPick={onPick} selected={selected} /></section>
+  return <section className="research-block">
+    <div className="research-block-header"><h3>{title}</h3>
+      {rows.length > 0 && exportName && <button type="button" className="research-secondary"
+        onClick={() => downloadCsv(exportName, tableColumns(rows, columns), rows)}><ArrowDownToLine size={14} />导出 CSV</button>}
+    </div>
+    <ResearchTable title={title} rows={rows} columns={columns} onPick={onPick} selected={selected} sortable={Boolean(exportName)} />
+  </section>
 }
 
 function metricRows(title: string, values: ResearchRow) {
@@ -156,7 +257,7 @@ function EventTimeline({ rows, onPick }: { rows: ResearchRow[]; onPick: (date: s
     const href = text(row.url ?? row.link)
     return <li key={index}>
       {date && <button type="button" className="research-secondary" onClick={() => onPick(date)}>{date}</button>}
-      <div><strong>{text(row.title ?? row.name)}</strong><p>{text(row.source)}</p>
+      <div><strong>{cellText(row.title ?? row.name)}</strong><p>{cellText(row.source)}</p>
         {/^https?:\/\//i.test(href) && <a href={href} rel="noreferrer" target="_blank">查看原文<ArrowUpRight size={12} /></a>}</div>
     </li>
   })}</ol>
@@ -180,8 +281,8 @@ function ConceptExample({ result }: { result: ResearchRow }) {
 }
 
 function ResearchReview({ review }: { review: ResearchRow }) {
-  const status = text(review.status)
-  const content = text(review.text ?? review.message ?? review.summary)
+  const status = humanizeStatusText(text(review.status))
+  const content = humanizeStatusText(text(review.text ?? review.message ?? review.summary))
   if (!status && !content) return null
   return <section className="research-block">
     <h3>AgentTeams 复核</h3>
@@ -236,9 +337,9 @@ function RuleEditor({ spec, onRun, busy }: { spec: ResearchRow; onRun: (spec: Re
   return (
     <form className="research-rule-form" onSubmit={event => { event.preventDefault(); onRun(next) }}>
       {([['conditions', 'combine', entry], ['exit_conditions', 'exit_combine', exits]] as const).map(([group, combination, conditions]) => conditions.length > 0 && <div key={group} className="research-rule-form">
-        {conditions.length > 1 && <label>{labels[combination]}<select value={text(next[combination]) || 'all'} onChange={event => setNext(current => ({ ...current, [combination]: event.target.value }))}>
+        {conditions.length > 1 && <label>{labels[combination]}<span><select value={text(next[combination]) || 'all'} onChange={event => setNext(current => ({ ...current, [combination]: event.target.value }))}>
           <option value="all">同时满足</option><option value="any">至少满足一条</option>
-        </select></label>}
+        </select></span></label>}
         {conditions.map((condition, index) => <fieldset key={index}>
           <legend>{group === 'conditions' ? '入场' : '退出'} · {conditionLabels[text(condition.kind)] ?? cellText(condition.kind)}</legend>
           <div className="research-rule-grid">{['window', 'fast', 'slow', 'multiplier', 'threshold_pct'].filter(key => condition[key] != null).map(key => (
@@ -259,9 +360,9 @@ function RuleEditor({ spec, onRun, busy }: { spec: ResearchRow; onRun: (spec: Re
             max={key === 'position_pct' ? 100 : key === 'hold_days' ? 500 : undefined}
             required={key !== 'hold_days' || !exits.length} value={text(next[key])} onChange={event => onField(key, event.target.value)} /></label>
         ))}
-        {next.mode === 'strategy' && <label>退出撮合时间<select value={text(next.exit_at) || 'close'} onChange={event => setNext(current => ({ ...current, exit_at: event.target.value }))}>
+        {next.mode === 'strategy' && <label>退出撮合时间<span><select value={text(next.exit_at) || 'close'} onChange={event => setNext(current => ({ ...current, exit_at: event.target.value }))}>
           <option value="close">收盘</option><option value="open">开盘</option>
-        </select></label>}
+        </select></span></label>}
       </div>
       <button className="research-primary" type="submit" disabled={busy}>{next.mode === 'strategy' ? '运行此规则' : '用新条件检验'}<ArrowUpRight size={15} /></button>
     </form>
@@ -295,7 +396,7 @@ export interface ResearchViewOptions {
   windowSize?: number
 }
 
-export function ResearchEvidence({ artifact, selection, options = {}, onSelection, onOptions, onAsk, onRun, busy }: {
+export function ResearchEvidence({ artifact, selection, options = {}, onSelection, onOptions, onAsk, onRun, busy, holding }: {
   artifact: TeamArtifact
   selection?: ChartContext
   options?: ResearchViewOptions
@@ -304,17 +405,39 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
   onAsk: (context: ChartContext, symbol?: string) => void
   onRun: (spec: ResearchRow) => void
   busy: boolean
+  holding?: ChartHolding
 }) {
   const [tab, setTab] = useState<'view' | 'data' | 'sources'>('view')
   const { priceStyle = 'candles', showMa = true, windowSize = 0 } = options
   const [rangeStart, setRangeStart] = useState<string>()
   const [selectRange, setSelectRange] = useState(false)
+  const referenceLines = useMemo(() => holdingReferenceLines(holding), [holding?.avg_cost, holding?.stop_loss_price, holding?.take_profit_price])
   const payload = artifact.payload
   const result = asRecord(payload.result ?? payload.research ?? payload)
   const meta = asRecord(result.metadata ?? payload.metadata ?? result.meta)
   const spec = asRecord(result.spec ?? payload.spec)
   const kind = text(payload.kind || result.kind) || 'missing'
+  const structuredView = kind === 'table' || kind === 'metrics'
   const symbol = text(meta.symbol || spec.symbol || payload.symbol)
+  const intraday = asRecord(result.intraday)
+  const minutePoints = useMemo(() => {
+    const points = new Map<number, ResearchRow>()
+    for (const row of asRows(intraday.points)) {
+      const timestamp = numberValue(row.timestamp)
+      if (timestamp != null && numberValue(row.price) != null) points.set(timestamp, row)
+    }
+    return [...points].sort(([a], [b]) => a - b)
+      .map(([timestamp, row]): ResearchRow & { timestamp: number } => ({ ...row, timestamp }))
+  }, [intraday.points])
+  const minuteLines = useMemo(() => pathLines(minutePoints.map(point => ({
+    ...point, vwap: point.avg_price_basis === 'turnover' ? point.avg_price : null,
+  })), [
+    { label: '分时价格', keys: ['price'], color: colors[0] },
+    { label: '成交量加权均价', keys: ['vwap'], color: colors[2] },
+  ]), [minutePoints])
+  const intradayQuote = asRecord(intraday.quote)
+  const minuteBaseline = spec.span !== '5d' && intradayQuote.date === minutePoints[minutePoints.length - 1]?.date
+    ? numberValue(intradayQuote.prev_close) ?? undefined : undefined
   const bars = useMemo(() => sortedRows(result.bars ?? result.price_bars), [result.bars, result.price_bars])
   const chartBars = useMemo(() => windowSize ? bars.slice(-windowSize) : bars, [bars, windowSize])
   const dates = useMemo(() => chartBars.map(dateValue), [chartBars])
@@ -354,7 +477,7 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
 
   const comparison = asRecord(result.comparison ?? payload.comparison)
   const compareRaw = result.series ?? comparison.series
-  const compareData = result.compare_rows ?? result.rows ?? comparison.rows ?? result.normalized_rows
+  const compareData = result.compare_rows ?? (structuredView ? undefined : result.rows) ?? comparison.rows ?? result.normalized_rows
   const compareRows = useMemo(() => {
     const nested = asRows(compareRaw).filter(series => Array.isArray(series.values))
     if (!nested.length) return sortedRows(compareData)
@@ -393,11 +516,26 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
   const benchmarkReturns = numericList(eventStudy.baseline_returns_pct ?? eventStudy.benchmark_returns_pct)
   const conditionRows = asRows(result.condition_rows)
   const unfilled = asRows(backtest.unfilled)
-  const summary = text(payload.summary ?? result.summary)
+  const summary = humanizeStatusText(text(payload.summary ?? result.summary))
   const warnings = [result.warnings, payload.warnings, result.missing_sources, result.missing, payload.missing, meta.coverage_notes].flatMap(value => Array.isArray(value) ? value : value ? [value] : [])
-  const tradingStart = text(meta.actual_start ?? meta.actual_start_date ?? meta.actual_first_date ?? bars[0]?.date ?? bars[0]?.time)
+  const tradingStart = text(meta.actual_start ?? meta.actual_start_date ?? meta.actual_first_date ?? bars[0]?.date ?? bars[0]?.time ?? minutePoints[0]?.date)
   const finalBar = bars[bars.length - 1]
-  const tradingEnd = text(meta.actual_end ?? meta.actual_end_date ?? meta.actual_last_date ?? finalBar?.date ?? finalBar?.time)
+  const tradingEnd = text(meta.actual_end ?? meta.actual_end_date ?? meta.actual_last_date ?? finalBar?.date ?? finalBar?.time ?? minutePoints[minutePoints.length - 1]?.date)
+  const stats = asRecord(result.stats)
+  const klineSummaryCards = kind === 'kline' ? klineCards(stats, text(stats.actual_start) || tradingStart, text(stats.actual_end) || tradingEnd) : []
+  const metricsCards = asRows(result.metrics_cards).flatMap((item): MetricCard[] => {
+    const label = text(item.label)
+    if (!label || item.value == null) return []
+    const { tone } = item
+    return [{
+      label, value: typeof item.value === 'number' ? formatNumber.format(item.value) : text(item.value),
+      note: text(item.note) || undefined,
+      tone: tone === 'up' || tone === 'down' || tone === 'accent' ? tone : 'neutral',
+    }]
+  })
+  const explicitColumns = Array.isArray(result.columns) ? result.columns.filter((column): column is string => typeof column === 'string' && column.trim().length > 0) : undefined
+  const tableRows = structuredView ? asRows(result.rows) : []
+  const footnotes = Array.isArray(result.footnotes) ? result.footnotes.map(value => cellText(value)).filter(Boolean) : []
   const specimens = asRows(result.specimens)
   const sources = [...new Set([result.sources, payload.sources, meta.sources, meta.source, result.source, ...specimens.map(item => item.source)]
     .flatMap(value => Array.isArray(value) ? value : value ? [value] : []))]
@@ -415,18 +553,29 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
     }
   }
   const askSelected = () => onAsk(selection ?? { start_date: tradingStart || undefined, end_date: tradingEnd || undefined, metric: evidenceLabels[kind] }, symbol)
-  const genericRows = asRows(result.summary_rows ?? result.holdings ?? result.sectors ?? result.events ?? result.table ?? (kind !== 'compare' ? result.rows : undefined))
+  const genericRows = asRows(result.summary_rows ?? result.holdings ?? result.sectors ?? result.events ?? result.table ?? (kind !== 'compare' && !structuredView ? result.rows : undefined))
   const comparisonRows = asRows(comparison.metrics ?? comparison.summary ?? result.comparison_rows ?? result.metrics_rows ?? result.snapshots)
   const compareSummary = asRows(compareRaw).map(row => ({ symbol: row.symbol, name: row.name, return_pct: row.return_pct }))
   const sectors = [...asRows(result.top_sectors), ...asRows(result.bottom_sectors)].filter(row => row.name !== '行情暂不可用')
-  const breadth = [['上涨', result.advancing, '#c04f51'], ['平盘', result.flat, '#718078'], ['下跌', result.declining, '#24816b']].flatMap(([label, value, color]) => {
+  const breadth = [['上涨', result.advancing, '#DC2626'], ['平盘', result.flat, '#71717A'], ['下跌', result.declining, '#059669']].flatMap(([label, value, color]) => {
     const current = numberValue(value)
     return current != null ? [{ label: String(label), value: current, color: String(color) }] : []
   })
   const concentration = asRows(result.holdings).filter(row => numberValue(row.weight_pct) != null)
     .sort((left, right) => numberValue(right.weight_pct)! - numberValue(left.weight_pct)!)
     .slice(0, 8).map(row => ({ label: text(row.name ?? row.symbol), value: numberValue(row.weight_pct)!, display: cellText(row.weight_pct, 'weight_pct'), color: colors[0] }))
-  const riskRows = asRows(result.holdings).flatMap(row => asRows(row.risk).map(risk => ({ symbol: row.symbol, name: row.name, ...risk })))
+  const riskRows = asRows(result.holdings).flatMap(row => asRows(row.risk).map(risk => ({
+    symbol: row.symbol, name: row.name, ...risk,
+    domain: riskDomainLabel(risk.domain as RiskEvidence['domain']) ?? risk.domain,
+    ...(risk.fetch_id == null ? { status: '尚未核查', verdict: '尚无核查记录', completeness: null } : {}),
+  })))
+  const cachedRiskRows = Object.entries(asRecord(result.risk_domains)).map(([domain, evidence]) => ({
+    domain: riskDomainLabel(domain as RiskEvidence['domain']) ?? domain, ...asRecord(evidence),
+  }))
+  const relatedTables = [
+    ['已缓存的风险核查', cachedRiskRows], ['近期财务资料', result.financials],
+    ['最近成交', result.recent_fills], ['交易日志', result.journal_memories], ['生效中的监控规则', result.active_monitor_rules],
+  ] as const
   const tradeChanges = asRecord(comparison.trade_changes)
   const paramChanges = asRows(comparison.parameter_changes)
   const variantMetrics = comparisonMetrics(asRecord(comparison.before_metrics), asRecord(comparison.after_metrics))
@@ -434,7 +583,12 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
   const selectedTrade = asRecord(result.selected_trade)
   const selectedConditions = selection?.date ? thresholdByDate.get(selection.date) : undefined
   const assumptions = Array.isArray(backtest.assumptions) ? backtest.assumptions.filter((value): value is string => typeof value === 'string') : []
-  const hasChart = chartBars.length > 0 || compareLines.length > 0 || equityLines.length > 0
+  const canSelectChart = chartBars.length > 0 || compareLines.length > 0 || equityLines.length > 0
+  const hasChart = canSelectChart || minuteLines.length > 0
+  const canSelectRange = canSelectChart || (structuredView ? tableRows.some(tableDate) : genericRows.some(dateValue))
+  const structuredTable = tableRows.length > 0 && <EvidenceSection title={humanizeStatusText(artifact.title)}
+    rows={tableRows} columns={explicitColumns} exportName={`MakeMoney-table-${artifact.id}.csv`}
+    onPick={tableRows.some(tableDate) ? date => pointFor(date, '数据表格') : undefined} selected={selection} />
   const rulesBlock = showRules && ( <section className="research-block">
           <h3>规则与参数</h3>
           {Object.values(asRecord(result.assumptions)).some(value => value != null) && <p className="research-muted">已填入可替换的仓位或资金假设。请核对后运行。</p>}
@@ -443,11 +597,11 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
         </section>)
 
   return (
-    <div className="research-evidence" data-plotted={tab === 'view' && hasChart || undefined}>
+    <div className="research-evidence" data-plotted={tab === 'view' && hasChart || undefined} data-structured={structuredView || undefined}>
       <header className="research-evidence-title">
         <span className="research-type"><BookOpenText size={14} />{evidenceLabels[kind] || '研究资料'}</span>
-        <h2>{artifact.title}</h2>
-        {(symbol || tradingStart || tradingEnd) && <p>{[symbol, [tradingStart, tradingEnd].filter(Boolean).join(' 至 '), meta.frequency ? cellText(meta.frequency) : ''].filter(Boolean).join(' · ')}</p>}
+        <h2>{humanizeStatusText(artifact.title)}</h2>
+        {(symbol || tradingStart || tradingEnd) && <p className="font-num">{[symbol, [tradingStart, tradingEnd].filter(Boolean).join(' 至 '), meta.frequency ? cellText(meta.frequency) : ''].filter(Boolean).join(' · ')}</p>}
         {summary && (!hasChart || tab !== 'view') && <p>{summary}</p>}
       </header>
       <div className="research-tabs" aria-label="分析内容">
@@ -457,6 +611,9 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
       </div>
       {warnings.length > 0 && <div className="research-warnings"><CircleAlert size={16} /><ul>{[...new Set(warnings.map(value => cellText(value)))].map(value => <li key={value}>{value}</li>)}</ul></div>}
       {tab === 'view' && <>
+        {metricsCards.length > 0 && <section className="research-block"><h3>核心指标摘要</h3><MetricCardsGrid items={metricsCards} /></section>}
+        {structuredView && structuredTable}
+        {structuredView && footnotes.length > 0 && <ul className="research-footnotes font-num">{footnotes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
         {kind === 'strategy_draft' && rulesBlock}
         {Object.keys(comparison).length > 0 && (paramChanges.length > 0 || variantMetrics.length > 0) && <section className="research-block">
           <h3>策略版本对比</h3>
@@ -483,6 +640,15 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
           </details>}
         </section>}
         {Object.keys(selectedTrade).length > 0 && <EvidenceSection title="本轮选中的成交" rows={[selectedTrade]} onPick={date => pointFor(date, '成交记录')} selected={selection} />}
+        {minuteLines.length > 0 && <section className="research-block">
+          <h3>分时价格与成交量</h3>
+          <ResearchChart dates={minutePoints.map(dateValue)} timestamps={minutePoints.map(point => point.timestamp)}
+            intradaySpan={spec.span === '5d' ? '5d' : '1d'} lines={minuteLines} label="分时价格、均价和成交量"
+            candles={minutePoints.map((row, index) => ({ close: row.price, volume: row.volume,
+              open: dateValue(minutePoints[index - 1] ?? {}) === dateValue(row) ? minutePoints[index - 1]?.price : row.price }))}
+            baselinePrice={minuteBaseline}
+            showCandles={false} showVolume />
+        </section>}
         {chartBars.length > 0 && <section className="research-block">
           <div className="research-block-header">
             <h3>价格与成交量</h3>
@@ -490,14 +656,20 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
               <button type="button" aria-pressed={priceStyle === 'candles'} onClick={() => onOptions({ ...options, priceStyle: 'candles' })} title="K 线"><CandlestickChart size={15} />K 线</button>
               <button type="button" aria-pressed={priceStyle === 'line'} onClick={() => onOptions({ ...options, priceStyle: 'line' })} title="收盘价"><LineChart size={15} />收盘</button>
               {maKeys.length > 0 && <button type="button" aria-pressed={showMa} onClick={() => onOptions({ ...options, showMa: !showMa })}>均线</button>}
-              <select aria-label="图表区间" value={windowSize} onChange={event => onOptions({ ...options, windowSize: Number(event.target.value) })}><option value={0}>全部</option><option value={60}>近 60 根</option><option value={20}>近 20 根</option></select>
+              <span><select aria-label="图表区间" value={windowSize} onChange={event => onOptions({ ...options, windowSize: Number(event.target.value) })}><option value={0}>全部</option><option value={60}>近 60 根</option><option value={20}>近 20 根</option></select></span>
             </div>
           </div>
           <ResearchChart dates={dates} lines={barLines} candles={chartBars} markers={markers}
-            showCandles={priceStyle === 'candles'} showVolume volumeThresholds={volumeThresholds} label="日线、成交量及条件信号图" selection={selection} onPick={pointFor} />
+            showCandles={priceStyle === 'candles'} showVolume volumeThresholds={volumeThresholds} referenceLines={referenceLines} label="日线、成交量及条件信号图" selection={selection} onPick={pointFor} />
           <p className="research-muted">{[meta.adjustment ? cellText(meta.adjustment) : '', meta.volume_unit ? `成交量单位 ${cellText(meta.volume_unit)}` : '', meta.source ? cellText(meta.source) : ''].filter(Boolean).join(' · ')}</p>
           {markers.length > 0 && <p className="research-muted">棕色圆点为条件信号 · 红色买入 · 绿色卖出。</p>}
           {selectedConditions && selectedConditions.length > 0 && <ResearchTable title={`${selection?.date} 条件数值`} rows={selectedConditions.map(({ label, left, right, hit }) => ({ '条件': label, left, right, hit }))} />}
+        </section>}
+        {kind === 'kline' && Object.keys(stats).length > 0 && <section className="research-block">
+          <h3>核心区间统计</h3>
+          <MetricCardsGrid items={klineSummaryCards} />
+          <details><summary>展开全部统计字段</summary><ResearchTable title="区间统计"
+            rows={metricRows('指标', { ...stats, ...(stats.latest_ma ? { latest_ma: cellText(stats.latest_ma) } : {}) })} /></details>
         </section>}
         {compareLines.length > 0 && <section className="research-block">
           <h3>同起点走势</h3>
@@ -529,19 +701,26 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
         {kind === 'events' && genericRows.length > 0 && <section className="research-block"><h3>新闻与公告时间线</h3><EventTimeline rows={genericRows} onPick={date => pointFor(date, '已记录事项')} /></section>}
         <ConceptExample result={result} />
         {comparisonRows.length > 0 && <EvidenceSection title="可比指标" rows={comparisonRows} />}
-        {genericRows.length > 0 && kind !== 'events' && <EvidenceSection title={kind === 'portfolio' ? '持仓与估值明细' : '分析明细'} rows={kind === 'portfolio' ? genericRows.map(({ risk: _risk, ...item }) => item) : genericRows} onPick={genericRows.some(dateValue) ? pointFor : undefined} selected={selection} />}
+        {genericRows.length > 0 && kind !== 'events' && !structuredView && <EvidenceSection title={kind === 'portfolio' ? '持仓与估值明细' : '分析明细'} rows={kind === 'portfolio' ? genericRows.map(({ risk: _risk, ...item }) => item) : genericRows} onPick={genericRows.some(dateValue) ? pointFor : undefined} selected={selection} />}
         {riskRows.length > 0 && <EvidenceSection title="持仓风险证据" rows={riskRows} onPick={riskRows.some(dateValue) ? pointFor : undefined} selected={selection} />}
+        {relatedTables.map(([title, value]) => {
+          const rows = asRows(value)
+          return rows.length > 0 && <EvidenceSection key={title} title={title} rows={rows} />
+        })}
         <ResearchReview review={asRecord(result.upstream)} />
         {kind !== 'strategy_draft' && rulesBlock}
-        {!!(hasChart || genericRows.some(dateValue)) && <div className="research-context">
-          <span>{selectRange ? rangeStart ? '再选择一个交易日作为区间终点' : '先在图表或数据表中选择区间起点' : selection ? [selection.date, selection.start_date, selection.end_date].filter(Boolean).join(' 至 ') : '点击图表日期或从数据表选择行'}</span>
-          <button type="button" className="research-secondary" aria-pressed={selectRange} onClick={() => { setSelectRange(!selectRange); setRangeStart(undefined) }}><MoveHorizontal size={15} />区间</button>
+        {(canSelectRange || structuredView) && <div className="research-context">
+          <span className={selection ? 'font-num' : undefined}>{!canSelectRange ? '可基于当前统计视图直接追问' : selectRange ? rangeStart ? '再选择一个交易日作为区间终点' : '先在图表或数据表中选择区间起点' : selection ? [selection.date, selection.start_date, selection.end_date].filter(Boolean).join(' 至 ') : structuredView ? '从数据表选择日期后可追问' : '点击图表日期或从数据表选择行'}</span>
+          {canSelectRange && <button type="button" className="research-secondary" aria-pressed={selectRange} onClick={() => { setSelectRange(!selectRange); setRangeStart(undefined) }}><MoveHorizontal size={15} />区间</button>}
           {selection && <button type="button" className="research-secondary" onClick={() => { onSelection(); setRangeStart(undefined); setSelectRange(false) }}>清除</button>}
-          <button type="button" className="research-primary" onClick={askSelected} disabled={busy || Boolean(selectRange && rangeStart)}>{selection ? '问这段' : '根据本图追问'}<ArrowUpRight size={15} /></button>
+          <button type="button" className="research-primary" onClick={askSelected} disabled={busy || Boolean(selectRange && rangeStart)}>{structuredView ? '根据本表追问' : selection ? '问这段' : '根据本图追问'}<ArrowUpRight size={15} /></button>
         </div>}
       </>}
       {summary && hasChart && tab === 'view' && <p className="research-muted">{summary}</p>}
       {tab === 'data' && <>
+        {structuredTable}
+        {minutePoints.length > 0 && <EvidenceSection title={`分时行情 · ${minutePoints.length} 行`}
+          rows={minutePoints.map(({ timestamp: _timestamp, time, ...point }) => ({ ...point, '分钟': time }))} />}
         {bars.length > 0 && <EvidenceSection title={`原始行情 · ${bars.length} 行`} rows={bars} onPick={pointFor} selected={selection} />}
         {conditionRows.length > 0 && <EvidenceSection title="逐日条件明细" rows={conditionRows} onPick={pointFor} selected={selection} />}
         {signalRows.length > 0 && <EvidenceSection title="命中信号" rows={signalRows} onPick={pointFor} selected={selection} />}
@@ -553,7 +732,7 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
         {compareRows.length > 0 && <EvidenceSection title="比较原始日期与数值" rows={compareRows} onPick={pointFor} selected={selection} />}
         {genericRows.length > 0 && <EvidenceSection title="分析明细" rows={genericRows} onPick={genericRows.some(dateValue) ? pointFor : undefined} selected={selection} />}
         <section className="research-block"><h3><Braces size={16} />原始工件</h3>
-          <details><summary>展开原始字段</summary><pre className="research-json">{JSON.stringify(payload, null, 2)}</pre></details>
+          <details><summary>查看数据字段</summary><pre className="research-json">{humanizeStatusText(JSON.stringify(payload, null, 2))}</pre></details>
           <button type="button" className="research-secondary" onClick={() => {
             const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }))
             const download = document.createElement('a')
@@ -564,7 +743,7 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
           }}><ArrowDownToLine size={15} />下载数据</button>
         </section>
         {specimens.length > 0 && specimens.filter(specimen => asRows(specimen.bars).length > 0).map(specimen => <EvidenceSection key={text(specimen.symbol)} title={`${text(specimen.name ?? specimen.symbol)}实际行情`} rows={asRows(specimen.bars)} onPick={pointFor} selected={selection} />)}
-        {(selection || hasChart) && <div className="research-context"><span>{selectRange ? rangeStart ? '再选区间终点' : '请选择区间起点' : selection ? [selection.date, selection.start_date, selection.end_date].filter(Boolean).join(' 至 ') : '选一行可带入追问'}</span>
+        {(selection || canSelectChart) && <div className="research-context"><span>{selectRange ? rangeStart ? '再选区间终点' : '请选择区间起点' : selection ? [selection.date, selection.start_date, selection.end_date].filter(Boolean).join(' 至 ') : '选一行可带入追问'}</span>
           <button type="button" className="research-secondary" aria-pressed={selectRange} onClick={() => { setSelectRange(!selectRange); setRangeStart(undefined) }}><MoveHorizontal size={15} />区间</button>
           {!!selection && <button type="button" className="research-primary" disabled={busy || Boolean(selectRange && rangeStart)} onClick={askSelected}>问这段<ArrowUpRight size={15} /></button>}
         </div>}
@@ -587,39 +766,7 @@ export function ResearchEvidence({ artifact, selection, options = {}, onSelectio
         </section>
         <ResearchReview review={asRecord(result.upstream)} />
       </>}
-      {!hasChart && tab === 'view' && !genericRows.length && !summary && !warnings.length && !showRules && <p className="research-muted research-no-data">本轮暂无可绘制的时间序列。完整依据可在数据和来源中查看。</p>}
-    </div>
-  )
-}
-
-const explore = [
-  { icon: CandlestickChart, title: '行情与均线', detail: '按日期看开高低收、成交量和均线', prompt: '看贵州茅台 2024 年 1 月 1 日到 6 月 30 日的日 K，叠加 20 日均线。' },
-  { icon: BarChart3, title: '证券对比', detail: '核对同起点走势和可比指标', prompt: '比较贵州茅台和五粮液最近三个月的走势。' },
-  { icon: FlaskConical, title: '策略研究', detail: '检查量价信号、后续收益和回撤', prompt: '检验贵州茅台 2024 年收盘突破此前 20 日最高价、成交量超过此前 5 日均量 1.5 倍后的表现。' },
-]
-
-export function EmptyResearchEvidence({ onPrompt, loading, onStock, stocks, hasWatchlist }: {
-  onPrompt: (value: string) => void
-  loading: boolean
-  onStock: (stock: { symbol: string; name: string }) => void
-  stocks: { symbol: string; name: string }[]
-  hasWatchlist: boolean
-}) {
-  return (
-    <div className="research-empty">
-      <section className="research-stock-picks">
-        <h2>{hasWatchlist ? '我的自选' : '个股快查'}</h2>
-        <p>点选查看股票资料和 K 线，也可以在顶部搜索。</p>
-        <div>{stocks.map(stock => <button type="button" key={stock.symbol} onClick={() => onStock(stock)}>
-          <span><strong>{stock.name || stock.symbol}</strong><small>{stock.symbol}</small></span><ArrowUpRight size={15} />
-        </button>)}</div>
-      </section>
-      {loading && <p role="status" className="research-gathering">正在收集本轮分析资料…</p>}
-      {!loading && <div className="research-explore"><h3>可以这样研究</h3>
-        {explore.map(({ icon: Icon, title, detail, prompt }) => <button type="button" key={title} onClick={() => onPrompt(prompt)}>
-          <span className="research-explore-icon"><Icon size={19} strokeWidth={1.7} /></span><span><strong>{title}</strong><small>{detail}</small></span><ArrowUpRight size={16} />
-        </button>)}
-      </div>}
+      {!hasChart && tab === 'view' && !genericRows.length && !metricsCards.length && !tableRows.length && !klineSummaryCards.length && !summary && !warnings.length && !showRules && <p className="research-muted research-no-data">本轮暂无可绘制的时间序列。完整依据可在数据和来源中查看。</p>}
     </div>
   )
 }

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ArrowRight, ChevronDown, Search, X } from 'lucide-react'
-import { api, type QuickStock, type QuickStockProfileData } from '../api/client'
+import { api, type LiveQuoteTick, type QuickStock, type QuickStockProfileData } from '../api/client'
 import './StockQuickLookup.css'
 
 export type { QuickStock } from '../api/client'
@@ -131,7 +131,7 @@ function quoteTime(value: string) {
     month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date)
 }
 
-export function StockQuickProfile({ stock }: { stock: QuickStock }) {
+export function StockQuickProfile({ stock, liveQuote }: { stock: QuickStock; liveQuote?: LiveQuoteTick }) {
   const [data, setData] = useState<QuickStockProfileData | null>(null)
   const [error, setError] = useState('')
   const [refresh, setRefresh] = useState(0)
@@ -148,7 +148,8 @@ export function StockQuickProfile({ stock }: { stock: QuickStock }) {
   }, [stock.symbol, refresh])
 
   const profile = data?.symbol === stock.symbol ? data : null
-  const quote = profile?.quote
+  const live = liveQuote?.symbol === stock.symbol ? liveQuote : undefined
+  const quote = live ? { ...profile?.quote, ...live, previous_close: live.prev_close } : profile?.quote
   const change = quote?.change_pct
   const fields = [
     ['交易所', profile?.exchange], ['板块', profile?.board], ['行业', profile?.industry],
@@ -158,13 +159,13 @@ export function StockQuickProfile({ stock }: { stock: QuickStock }) {
     ['总市值', format(quote?.mv_billion, ' 亿')], ['市盈率 TTM', format(quote?.pe_ttm)], ['市净率', format(quote?.pb)],
   ]
   return <section className="sq-profile" aria-label="个股资料">
-    <div className="sq-identity"><h3>{profile?.name || stock.name || stock.symbol}</h3><span>{stock.symbol}</span>
+    <div className="sq-identity"><h3>{profile?.name || live?.name || stock.name || stock.symbol}</h3><span className="font-num">{stock.symbol}</span>
       <button type="button" className="sq-detail-toggle" aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>基本资料<ChevronDown size={13} /></button></div>
-    {quote ? <div className="sq-price-line">
+    {quote ? <div className="sq-price-line font-num">
       <strong>{format(quote.price)}<small> 元</small></strong>
       {change != null && <span className={change > 0 ? 'up' : change < 0 ? 'down' : ''}>{change > 0 ? '+' : ''}{format(change, '%')}</span>}
-      <small>{profile?.quote_source}{profile?.quote_cached && '缓存'} · <time dateTime={quote.as_of}>{quoteTime(quote.as_of)}</time></small>
+      <small>{live?.source ?? profile?.quote_source}{!live && profile?.quote_cached && '缓存'} · <time dateTime={quote.as_of}>{quoteTime(quote.as_of)}</time></small>
     </div> : <p className="sq-data-note" role="status">{error === stock.symbol ? <>资料暂时无法读取 <button onClick={() => setRefresh(v => v + 1)}>重试</button></>
       : profile ? '暂缺带时间的报价，可查看基本资料' : '正在读取证券资料与行情…'}</p>}
     {expanded && <div className="sq-details"><dl>{fields.map(([key, value]) =>

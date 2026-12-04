@@ -29,7 +29,8 @@ export const armedPauseLabels: Record<string, string> = {
 
 export const conditionLabels: Record<MonitorRuleType, string> = {
   PRICE_BELOW: '跌破目标价', PRICE_ABOVE: '涨破目标价',
-  CHANGE_PCT_BELOW: '当日跌幅达到', CHANGE_PCT_ABOVE: '当日涨幅达到',
+  CHANGE_PCT_BELOW: '日跌幅达到', CHANGE_PCT_ABOVE: '日涨幅达到',
+  TRAILING_TAKE_PROFIT: '移动回撤止盈',
 }
 
 export const actionLabels: Record<MonitorRuleInput['action_side'], string> = {
@@ -37,7 +38,7 @@ export const actionLabels: Record<MonitorRuleInput['action_side'], string> = {
 }
 
 export function formatMonitorRuleText(text: string): string {
-  return text.replace(/\b(?:PRICE_BELOW|PRICE_ABOVE|CHANGE_PCT_BELOW|CHANGE_PCT_ABOVE)\b/g,
+  return text.replace(/\b(?:PRICE_BELOW|PRICE_ABOVE|CHANGE_PCT_BELOW|CHANGE_PCT_ABOVE|TRAILING_TAKE_PROFIT)\b/g,
     (ruleType) => conditionLabels[ruleType as MonitorRuleType])
 }
 
@@ -49,7 +50,8 @@ export function formatAlertMessage(message: string): string {
 export function monitorCondition(rule: Pick<MonitorRuleInput, 'rule_type' | 'threshold' | 'action_side' | 'quantity'>) {
   const { rule_type, threshold, action_side, quantity } = rule
   const condition = rule_type === 'PRICE_BELOW' ? '跌破' : rule_type === 'PRICE_ABOVE' ? '涨破' : conditionLabels[rule_type]
-  const target = rule_type.startsWith('PRICE_') ? fmtYuan(threshold) : fmtPct(threshold)
+  const target = rule_type.startsWith('PRICE_') ? fmtYuan(threshold)
+    : rule_type === 'TRAILING_TAKE_PROFIT' ? `${threshold}%` : fmtPct(threshold)
   return `${condition} ${target} · ${actionLabels[action_side]}${action_side === 'ALERT' ? '' : ` ${quantity} 股`}`
 }
 

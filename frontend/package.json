@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --port 5173",
     "build": "tsc -b && vite build",
+    "build:cloud": "tsc -b && vite build --mode cloud",
     "preview": "vite preview --port 4173"
   },
   "dependencies": {
